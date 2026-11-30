@@ -2238,6 +2238,101 @@ fn block_fates(
     (fate, back)
 }
 
+/// Whether textures still in use are moved out of the texture blocks the sweep waits out
+/// (`VICTORY_POOL_MOVE=1`, off by default), and how many MiB a second (`VICTORY_POOL_MOVE_MB`, 128).
+/// After crbns/victory-tapin's `drain_moves` (r30-r35), reimplemented on this tree's sweep.
+fn pool_move_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_MOVE").is_some_and(|v| v == "1"))
+}
+
+fn pool_move_bytes() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_POOL_MOVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(128)
+            .clamp(8, 4096)
+    }) << 20
+}
+
+/// Since the start: textures moved out of waited-out blocks ([`move_out`]), their bytes, passes.
+#[cfg(windows)]
+pub(crate) static MOVED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Once a second, lets go of the host copies of textures the title fills whose piece lies in one of the
+/// `waited` blocks (draining, so no new piece goes there), up to [`pool_move_bytes`], as [`want_level`] replaces a
+/// copy: the next use makes it anew in another block from title memory, and the slots that show the old one go on
+/// showing it until the new one is filled (`grown`). Their slots are made due ([`crate::descriptor::host::moved`]) so
+/// the texture pass does that soon. Only textures placed in title memory, with no twin, the card never wrote into.
+#[cfg(windows)]
+fn move_out(waited: &[usize], all: &std::collections::BTreeSet<usize>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if now < NEXT.load(Relaxed) {
+        return;
+    }
+    NEXT.store(now + 1000, Relaxed);
+    let budget = pool_move_bytes();
+    let (mut bytes, mut n) = (0u64, 0u64);
+    let mut starts = Vec::new();
+    for &at in all.iter() {
+        if bytes >= budget {
+            break;
+        }
+        // SAFETY: as in `take_idle` (the caller holds the table).
+        let r = unsafe { &*(at as *const Resource) };
+        if !fills(&r.desc) || !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        let Ok(mut made) = r.host.made.try_lock() else {
+            continue;
+        };
+        let inside = made.as_ref().is_some_and(|(host, twin)| {
+            twin.is_none() && host.piece.is_some_and(|p| waited.contains(&p.block()))
+        });
+        if !inside {
+            continue;
+        }
+        // Under the lock, as in `want_level`.
+        crate::texture::unstage(at as This);
+        r.host.grown.store(true, Relaxed);
+        if let Some(old) = made.take() {
+            bytes += old.0.bytes;
+            if old.0.filled {
+                sweep_members().remove(&at);
+            }
+            REPLACED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((crate::host::moment(), old));
+        }
+        n += 1;
+        starts.push(r.data() as u64);
+    }
+    if n == 0 {
+        return;
+    }
+    MOVED[0].fetch_add(n, Relaxed);
+    MOVED[1].fetch_add(bytes, Relaxed);
+    let passes = MOVED[2].fetch_add(1, Relaxed) + 1;
+    crate::descriptor::host::moved(starts);
+    if passes == 1 || passes.is_multiple_of(10) {
+        tracing::info!(
+            frame = crate::frame::current(),
+            moved = n,
+            mb = bytes >> 20,
+            blocks = waited.len(),
+            total = MOVED[0].load(Relaxed),
+            total_mb = MOVED[1].load(Relaxed) >> 20,
+            given_back = crate::pool::drains()[3],
+            "texture pool: textures in use moved out of blocks being emptied (VICTORY_POOL_MOVE)"
+        );
+    }
+}
+
 #[cfg(windows)]
 fn sole_idle(r: &Resource, made: &Option<Made>, idle_ms: u64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2500,6 +2595,14 @@ pub(crate) fn let_go_idle() {
             }
             if let Some(host) = take_idle(i.at, idle_ms, age, &mut grace) {
                 room += gone(host, i.at, 2);
+            }
+        }
+        // `VICTORY_POOL_MOVE=1`: the blocks waited out still hold textures in use, so they never empty while
+        // the world streams (issue #21: "8 emptying", none returned). Move those textures out.
+        if pool_move_on() {
+            let waited: Vec<usize> = (0..blocks.len()).filter(|&b| fate[b] == Fate::WaitedOut).collect();
+            if !waited.is_empty() {
+                move_out(&waited, &all);
             }
         }
         QUIET.store(if went == 0 { 3 } else { 0 }, Relaxed);
