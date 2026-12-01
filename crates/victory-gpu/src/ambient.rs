@@ -185,15 +185,15 @@ pub(crate) struct Band {
     level: f32,
 }
 
+fn rt_band_from(asked: Option<&str>) -> Option<Band> {
+    parse_band(asked?)
+}
+
 pub(crate) fn rt_band() -> Option<Band> {
     static SET: OnceLock<Option<Band>> = OnceLock::new();
     *SET.get_or_init(|| {
-        let asked = std::env::var("VICTORY_AMBIENT_RT").ok().or_else(|| {
-            std::env::var_os("VICTORY_BVH_BUILDER")
-                .is_some_and(|v| v == "1")
-                .then(|| "0.7,1.5".to_owned())
-        });
-        let band = parse_band(&asked?)?;
+        let asked = std::env::var("VICTORY_AMBIENT_RT").ok();
+        let band = rt_band_from(asked.as_deref())?;
         tracing::info!(
             least = band.least,
             most = band.most,
@@ -1077,7 +1077,18 @@ mod tests {
             })
         );
         assert_eq!(parse_band(""), None);
+        assert_eq!(parse_band("0"), None);
         assert_eq!(parse_band("x,1"), None);
+        assert_eq!(rt_band_from(None), None);
+        assert_eq!(rt_band_from(Some("0")), None);
+        assert_eq!(
+            rt_band_from(Some("0.7,1.5")),
+            Some(Band {
+                least: 0.7,
+                most: 1.5,
+                level: 0.8
+            })
+        );
     }
 
     #[test]
