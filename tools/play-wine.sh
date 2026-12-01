@@ -33,4 +33,13 @@ if [ -n "${PROTON_DIR:-}" ] && [ -n "${VICTORY_PROTON_WINESERVER:-}" ]; then
 fi
 export WINESERVER="$wineserver_cmd"
 trap 'timeout -k 1s 4s "$wineserver_cmd" -k >/dev/null 2>&1 || true' EXIT
+# Pads switched on (or back on) while the title runs. Our network namespace
+# (unshare -n in run.sh) hears no uevents, neither the kernel's nor udevd's,
+# so udev monitors never learn of a new device: have Wine's HID bus and SDL
+# watch /dev with inotify instead. Removals were seen either way.
+export SDL_JOYSTICK_DISABLE_UDEV=1 SDL_HIDAPI_UDEV=0
+if [ -f "${WINEPREFIX:-}/system.reg" ] && ! grep -q '^"DisableUdevd"=dword:00000001' "$WINEPREFIX/system.reg"; then
+  "$wine_cmd" reg add 'HKLM\System\CurrentControlSet\Services\winebus' /v DisableUdevd /t REG_DWORD /d 1 /f >/dev/null 2>&1 ||
+    echo "could not set winebus DisableUdevd: pads switched on mid-game may go unseen" >&2
+fi
 "$wine_cmd" "$@"
