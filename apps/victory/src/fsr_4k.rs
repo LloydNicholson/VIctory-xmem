@@ -63,13 +63,7 @@ impl FsrPreset {
 
     #[cfg(test)]
     pub(super) fn render_size(self) -> [u32; 2] {
-        self.render_size_for(STOCK_OUTPUT)
-    }
-
-    /// The size the title renders at for `output`: it multiplies the
-    /// output size by the preset's scale.
-    pub(super) fn render_size_for(self, output: (u32, u32)) -> [u32; 2] {
-        [output.0 as f32, output.1 as f32].map(|size| (size * self.render_scale()) as u32)
+        render_size(STOCK_OUTPUT, self.render_scale())
     }
 }
 
@@ -81,6 +75,37 @@ pub(super) const STOCK_OUTPUT: (u32, u32) = (3840, 2160);
 /// one of the title's modes (e.g. 2560x1440: the HUD keeps its 1440p size
 /// and the post-processing and the upscaling run at 1440p, not 4K). Unset:
 /// the stock 3840x2160.
+/// `VICTORY_FSR_SCALE=<s>`, 0.5 to 1.0: the share of the output an FSR
+/// session renders at, in place of its preset's (2/3, 1/1.7, 1/2). Pick
+/// one that gives a whole render size: into 2560x1440, the Quality preset's
+/// 2/3 is 1706.67 pixels wide and its shadows flicker; 0.75 renders exactly
+/// 1920x1080.
+pub(super) fn requested_scale() -> Result<Option<f32>> {
+    scale_from(std::env::var("VICTORY_FSR_SCALE").ok().as_deref())
+}
+
+fn scale_from(spec: Option<&str>) -> Result<Option<f32>> {
+    let Some(spec) = spec else { return Ok(None) };
+    let scale: f32 = spec
+        .trim()
+        .parse()
+        .ok()
+        .filter(|s| (0.5..=1.0).contains(s))
+        .with_context(|| format!("VICTORY_FSR_SCALE={spec}: expected 0.5 to 1.0"))?;
+    Ok(Some(scale))
+}
+
+/// The size the title renders at for `output` and `scale`: it multiplies
+/// the output size by the scale and drops the fraction.
+pub(super) fn render_size(output: (u32, u32), scale: f32) -> [u32; 2] {
+    [output.0 as f32, output.1 as f32].map(|size| (size * scale) as u32)
+}
+
+/// Whether `output` times `scale` is a whole number of pixels both ways.
+pub(super) fn whole(output: (u32, u32), scale: f32) -> bool {
+    [output.0, output.1].iter().all(|&size| (size as f32 * scale).fract() == 0.0)
+}
+
 pub(super) fn requested_output() -> Result<(u32, u32)> {
     output_from(std::env::var("VICTORY_FSR_OUTPUT").ok().as_deref())
 }
@@ -100,7 +125,10 @@ pub(super) fn prepare_fsr_4k(
     image: &mut PreparedImage,
     preset: FsrPreset,
     output: (u32, u32),
+    scale: f32,
 ) -> Result<()> {
+    // The stock FSR branch loads 2/3; any other scale is a private literal.
+    let custom = scale != 2.0 / 3.0;
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "FSR at 4K is unavailable for this retail game build"
@@ -126,7 +154,7 @@ pub(super) fn prepare_fsr_4k(
     );
     const NATIVE_LOAD: u32 = 0x028e_f6a8;
     const QUALITY_LOAD: u32 = 0x028e_f6b2;
-    if preset != FsrPreset::Quality {
+    if custom {
         ensure!(
             *field::<10>(image, NATIVE_LOAD)?
                 == [0xc5, 0xfa, 0x10, 0x05, 0x28, 0x78, 0x6d, 0x03, 0xeb, 0x08]
@@ -155,12 +183,12 @@ pub(super) fn prepare_fsr_4k(
         0xeb,
         0x0a,
     ];
-    if preset != FsrPreset::Quality {
+    if custom {
         // The jump makes the native-scale instruction unreachable. Reuse
         // its RIP operand bytes for a private literal, leaving the constants
         // used by other passes unchanged.
         let local_scale = NATIVE_LOAD + 4;
-        *field::<4>(image, local_scale)? = preset.render_scale().to_le_bytes();
+        *field::<4>(image, local_scale)? = scale.to_le_bytes();
         let displacement = local_scale as i32 - (QUALITY_LOAD as i32 + 8);
         *field::<4>(image, QUALITY_LOAD + 4)? = displacement.to_le_bytes();
     }
@@ -168,10 +196,18 @@ pub(super) fn prepare_fsr_4k(
         renderer = 7,
         preset = preset.name(),
         quality = preset.mode(),
-        expected_render = ?preset.render_size_for(output),
+        scale,
+        expected_render = ?render_size(output, scale),
         output = ?[output.0, output.1],
         "Selected Series X FSR with the stock 4K frontend"
     );
+    if !whole(output, scale) {
+        tracing::warn!(
+            scale,
+            output = ?[output.0, output.1],
+            "FSR: the render size is not a whole number of pixels (the title drops the fraction; shadows flicker): pick VICTORY_FSR_SCALE so that it is, e.g. 0.75 into 2560x1440"
+        );
+    }
     Ok(())
 }
 
@@ -197,9 +233,18 @@ mod tests {
         assert_eq!(output_from(None).unwrap(), (3840, 2160));
         assert_eq!(output_from(Some("2560x1440")).unwrap(), (2560, 1440));
         assert!(output_from(Some("1600x900")).is_err());
-        assert_eq!(FsrPreset::Quality.render_size_for((2560, 1440)), [1706, 960]);
-        assert_eq!(FsrPreset::Performance.render_size_for((2560, 1440)), [1280, 720]);
+        assert_eq!(render_size((2560, 1440), 2.0 / 3.0), [1706, 960]);
+        assert_eq!(render_size((2560, 1440), 0.5), [1280, 720]);
+        assert_eq!(render_size((2560, 1440), 0.75), [1920, 1080]);
         assert_eq!(FsrPreset::Quality.render_size(), [2560, 1440]);
+        // Quality into 1440p is 1706.67 wide (its shadows flicker); 0.75 is whole.
+        assert!(!whole((2560, 1440), 2.0 / 3.0));
+        assert!(whole((2560, 1440), 0.75));
+        assert!(whole((2560, 1440), 0.5));
+        assert!(whole((3840, 2160), 2.0 / 3.0));
+        assert_eq!(scale_from(None).unwrap(), None);
+        assert_eq!(scale_from(Some("0.75")).unwrap(), Some(0.75));
+        assert!(scale_from(Some("0.3")).is_err());
     }
 
     #[test]
@@ -216,7 +261,7 @@ mod tests {
             let mut image = victory_loader::prepare(&bytes).unwrap();
             let scanout = *field::<5>(&mut image, 0x0247_ad4a).unwrap();
             let settings = *field::<8>(&mut image, 0x0580_48d4).unwrap();
-            prepare_fsr_4k(&mut image, preset, STOCK_OUTPUT).unwrap();
+            prepare_fsr_4k(&mut image, preset, STOCK_OUTPUT, preset.render_scale()).unwrap();
             assert_eq!(*field::<16>(&mut image, SDR_MODE).unwrap(), STOCK_SDR_MODE);
             assert_eq!(*field::<5>(&mut image, 0x0247_ad4a).unwrap(), scanout);
             assert_eq!(*field::<8>(&mut image, 0x0580_48d4).unwrap(), settings);

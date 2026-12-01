@@ -59,6 +59,7 @@ pub fn run(
     let cfg = victory_core::Config::load()?;
     let fsr = fsr_4k::FsrPreset::requested()?;
     let fsr_output = fsr_4k::requested_output()?;
+    let fsr_scale = fsr_4k::requested_scale()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -77,7 +78,8 @@ pub fn run(
             matches!(console, Console::SeriesX),
             "FSR 4K requires Series X mode"
         );
-        fsr_4k::prepare_fsr_4k(&mut prepared, preset, fsr_output)?;
+        let scale = fsr_scale.unwrap_or_else(|| preset.render_scale());
+        fsr_4k::prepare_fsr_4k(&mut prepared, preset, fsr_output, scale)?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
             "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
         )?;

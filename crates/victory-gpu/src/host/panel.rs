@@ -561,7 +561,15 @@ fn upscaler() -> &'static Upscaler {
     static IT: OnceLock<Upscaler> = OnceLock::new();
     IT.get_or_init(|| {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_ascii_lowercase());
-        let fsr = |scale, name, short| Upscaler { scale, name, short };
+        // `VICTORY_FSR_SCALE` (0.5 to 1.0) replaces an FSR preset's scale.
+        let fsr_scale = var("VICTORY_FSR_SCALE")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|s| (0.5..=1.0).contains(s));
+        let fsr = |scale: f32, name, short| Upscaler {
+            scale: fsr_scale.unwrap_or(scale),
+            name,
+            short,
+        };
         match var("VICTORY_FSR_4K").as_deref() {
             Some("quality") => fsr(2.0 / 3.0, "FSR 4 Quality", "FSR4 Q"),
             Some("balanced") => fsr(1.0 / 1.7, "FSR 4 Balanced", "FSR4 B"),
