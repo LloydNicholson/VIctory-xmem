@@ -1,6 +1,6 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
+//! (host slots 0-3); once none is connected, the keyboard drives one
+//! stand-in gamepad (`FALLBACK_BUTTONS`), which then stays. The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
 #![allow(non_snake_case)]
@@ -486,12 +486,13 @@ fn merged(a: PadState, b: PadState) -> PadState {
 }
 
 /// Whether the title sees one pad that is always there, fed by the keyboard
-/// and by every host pad (on by default; `VICTORY_ONE_PAD=0` shows each host
-/// pad as a device of its own, and the stand-in only while there is none).
-/// The title keeps to the pad it started with: with the stand-in taken away
-/// when a pad was switched on, it showed its controller-disconnected screen
-/// until the pad was off again. It also keeps a pad the host lists twice (its
-/// own slot and a remapper's) from being two players.
+/// and by every host pad (`VICTORY_ONE_PAD=1`; off by default, each host pad
+/// is a device of its own, and the stand-in comes while there is none and
+/// then stays, fed by the host pads too). The title keeps to the pad it
+/// started with: with the stand-in taken away when a pad was switched on, it
+/// showed its controller-disconnected screen until the pad was off again.
+/// One pad also keeps a pad the host lists twice (its own slot and a
+/// remapper's) from being two players.
 fn one_pad() -> bool {
     std::env::var_os("VICTORY_ONE_PAD").is_some_and(|v| v == "1")
 }
@@ -1008,11 +1009,17 @@ impl State {
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
         }
+        // The stand-in comes while there is no host pad and, once there,
+        // stays (the title may hold it: taking it away showed its
+        // controller-lost screen, which a pad of another device never
+        // ended); host pads feed it too.
         let any_pad = pads.iter().any(Option::is_some);
+        let keep_stand_in = !any_pad || self.slots[FALLBACK].connected;
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then_some(Value::Pad(stand_in));
+        let fallback =
+            keep_stand_in.then(|| Value::Pad(pads.into_iter().flatten().fold(stand_in, merged)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1495,8 +1502,7 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
-    let one_pad = device.hub().one_pad;
-    if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
+    if device.index >= PADS && device.index != FALLBACK {
         return;
     }
     let [low, high, ..] = if params.is_null() {
@@ -1507,8 +1513,8 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     };
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     let mut source = lock(&device.hub().source);
-    if one_pad {
-        // The one pad is every host pad.
+    if device.index == FALLBACK {
+        // The stand-in (and the one pad) is every host pad.
         for slot in 0..PADS {
             if source.pad(slot).is_some() {
                 source.rumble(slot, speed(low), speed(high));
@@ -2301,10 +2307,8 @@ mod tests {
             ..Default::default()
         });
         hub.poll();
-        assert_eq!(
-            log.lock().unwrap()[1..],
-            [(1, STATUS_CONNECTED, 0), (FALLBACK, 0, STATUS_CONNECTED)]
-        );
+        // The pad comes; the stand-in the title may be holding stays.
+        assert_eq!(log.lock().unwrap()[1..], [(1, STATUS_CONNECTED, 0)]);
 
         let first = current(hub, GAMEPAD_KIND, 1).unwrap();
         assert_eq!(pad(first).buttons, A);
@@ -2336,15 +2340,116 @@ mod tests {
 
         host.lock().unwrap().pads[1] = None;
         hub.poll();
-        assert_eq!(
-            log.lock().unwrap()[3..],
-            [(1, 0, STATUS_CONNECTED), (FALLBACK, STATUS_CONNECTED, 0)]
-        );
+        assert_eq!(log.lock().unwrap()[2..], [(1, 0, STATUS_CONNECTED)]);
         assert_eq!(current(hub, GAMEPAD_KIND, 1), Err(DEVICE_DISCONNECTED));
-        // The stand-in is back, at rest.
+        // The stand-in is still there, at rest.
         let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(rest), PadState::default());
         release(rest);
+    }
+
+    /// Started without a pad, the title holds the stand-in. A pad switched
+    /// on later must not take that away (the title then showed its
+    /// controller-lost screen and kept it up), and its input has to reach
+    /// the device the title holds.
+    #[test]
+    fn a_pad_switched_on_mid_game_feeds_the_stand_in_the_title_holds() {
+        let (hub, host) = fake();
+        let log = Log::default();
+        register(hub, GAMEPAD_KIND, 2, &log);
+        assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
+        let stand_in = |hub: &Hub| {
+            let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            let p = pad(r);
+            release(r);
+            p
+        };
+
+        host.lock().unwrap().keys = vec![key(b'D')];
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: A,
+            left_y: -0.5,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(log.lock().unwrap()[1..], [(0, STATUS_CONNECTED, 0)]);
+        let p = stand_in(hub);
+        assert_eq!((p.buttons, p.left_x, p.left_y), (A, 1.0, -0.5));
+        // The title rumbling the stand-in reaches the pad behind it.
+        set_rumble(&hub.devices[FALLBACK], &[1.0, 0.5, 0.0, 0.0]);
+        assert_eq!(host.lock().unwrap().rumble, [(0, u16::MAX, u16::MAX / 2)]);
+
+        // Off again: the pad goes, the stand-in stays and is the keyboard's.
+        host.lock().unwrap().pads[0] = None;
+        hub.poll();
+        assert_eq!(log.lock().unwrap()[2..], [(0, 0, STATUS_CONNECTED)]);
+        let p = stand_in(hub);
+        assert_eq!((p.buttons, p.left_x, p.left_y), (0, 1.0, 0.0));
+        host.lock().unwrap().rumble.clear();
+        set_rumble(&hub.devices[FALLBACK], &[1.0, 1.0, 0.0, 0.0]);
+        assert!(host.lock().unwrap().rumble.is_empty());
+    }
+
+    /// Started with a pad, the title holds that pad's device. Switched off it
+    /// goes (the title's controller-lost screen); switched on again it comes
+    /// back as the same device, which is what ends that screen.
+    #[test]
+    fn a_pad_off_and_on_again_comes_back_as_the_same_device() {
+        let (hub, host) = fake();
+        let held = PadState {
+            buttons: A,
+            ..Default::default()
+        };
+        host.lock().unwrap().pads[0] = Some(held);
+        hub.poll();
+        let log = Log::default();
+        register(hub, GAMEPAD_KIND, 2, &log);
+        // The stand-in came at the first poll (no pad yet) and stays.
+        assert_eq!(
+            *log.lock().unwrap(),
+            [(0, STATUS_CONNECTED, 0), (FALLBACK, STATUS_CONNECTED, 0)]
+        );
+        let held_device: *const Device = &hub.devices[0];
+
+        host.lock().unwrap().pads[0] = None;
+        hub.poll();
+        assert_eq!(log.lock().unwrap()[2..], [(0, 0, STATUS_CONNECTED)]);
+        assert_eq!(device_status(held_device), 0);
+        assert_eq!(current(hub, GAMEPAD_KIND, 0), Err(DEVICE_DISCONNECTED));
+
+        host.lock().unwrap().pads[0] = Some(held);
+        hub.poll();
+        assert_eq!(log.lock().unwrap()[3..], [(0, STATUS_CONNECTED, 0)]);
+        assert_eq!(device_status(held_device), STATUS_CONNECTED);
+        let r = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(r).buttons, A);
+        assert!(std::ptr::eq(reading(r).device, held_device));
+        release(r);
+    }
+
+    /// A pad on before the hub's first poll never brings the stand-in.
+    #[test]
+    fn a_pad_there_from_the_start_has_no_stand_in_beside_it() {
+        let host = Arc::new(Mutex::new(FakeHost::default()));
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), false);
+        hub.poll();
+        let log = Log::default();
+        register(hub, GAMEPAD_KIND, 2, &log);
+        assert_eq!(*log.lock().unwrap(), [(0, STATUS_CONNECTED, 0)]);
+        host.lock().unwrap().pads[0] = None;
+        hub.poll();
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        // Lost once, the stand-in came for the keyboard and stays.
+        assert_eq!(
+            log.lock().unwrap()[1..],
+            [
+                (0, 0, STATUS_CONNECTED),
+                (FALLBACK, STATUS_CONNECTED, 0),
+                (0, STATUS_CONNECTED, 0)
+            ]
+        );
     }
 
     #[test]
@@ -2529,9 +2634,15 @@ mod tests {
         type Rumble = extern "system" fn(*const Device, *const [f32; 4]);
         let rumble = slot::<Rumble, _>(device, 0x50);
         rumble(device, &[0.5, 1.0, 1.0, 1.0]);
+        // The stand-in (there since the first poll) rumbles the pads behind it.
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
+        // The keyboard has no motor.
+        rumble(&hub.devices[KEYBOARD], &[1.0; 4]);
         rumble(device, std::ptr::null());
-        assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+        assert_eq!(
+            host.lock().unwrap().rumble,
+            [(2, 32767, 65535), (2, 65535, 65535), (2, 0, 0)]
+        );
     }
 
     #[test]
