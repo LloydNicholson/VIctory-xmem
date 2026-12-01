@@ -89,12 +89,10 @@ pub fn run(
             .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
-        unsafe {
-            std::env::set_var(
-                "VICTORY_DISPLAY_MODE",
-                format!("{}x{}", fsr_output.0, fsr_output.1),
-            )
-        };
+        // The display stays the 4K one whatever VICTORY_FSR_OUTPUT is, as
+        // without FSR: the title lays its menus and HUD out for the display
+        // it is told of (a 1440p one made the weapon wheel and menus wrong).
+        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
