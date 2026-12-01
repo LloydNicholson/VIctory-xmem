@@ -77,10 +77,15 @@ pub(super) const STOCK_OUTPUT: (u32, u32) = (3840, 2160);
 /// 2/3 is 1706.67 pixels wide (the title drops the fraction, so the two
 /// axes scale differently); 0.75 renders exactly 1920x1080.
 ///
-/// Known, whatever the scale: with FSR 4 the title's shadows flicker in
-/// some scenes, seen into 4K and into 1440p at whole render sizes; at the
-/// same spot without FSR (the title's own upscaler) they do not. An earlier
-/// note here blamed the fractional size; that was wrong.
+/// Shadow flicker, measured (2026-12-01; the opening spot by the car,
+/// standing; 60 frames over 12 s grabbed from the window, brightness of the
+/// road under the tree shadow): the shadow drops out every other grabbed
+/// frame or so (frames with ~700 fewer draws) with the title's own upscaler
+/// at 2560x1440 (2 runs) and 3840x2160 (1 run), and with FSR 4 into 4K and
+/// ray tracing off (1 run); with FSR 4 into 4K and ray tracing on it stayed
+/// (2 runs). So it is not FSR's: likely a shadow cache the title reuses
+/// between frames that is not kept. Earlier notes here blamed the fractional
+/// size, then FSR 4 (one same-spot look each); both were wrong.
 pub(super) fn requested_scale() -> Result<Option<f32>> {
     scale_from(std::env::var("VICTORY_FSR_SCALE").ok().as_deref())
 }
