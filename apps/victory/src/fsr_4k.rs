@@ -74,8 +74,13 @@ pub(super) const STOCK_OUTPUT: (u32, u32) = (3840, 2160);
 /// `VICTORY_FSR_SCALE=<s>`, 0.5 to 1.0: the share of the output an FSR
 /// session renders at, in place of its preset's (2/3, 1/1.7, 1/2). Pick
 /// one that gives a whole render size: into 2560x1440, the Quality preset's
-/// 2/3 is 1706.67 pixels wide and its shadows flicker; 0.75 renders exactly
-/// 1920x1080.
+/// 2/3 is 1706.67 pixels wide (the title drops the fraction, so the two
+/// axes scale differently); 0.75 renders exactly 1920x1080.
+///
+/// Known, whatever the scale: with FSR 4 the title's shadows flicker in
+/// some scenes, seen into 4K and into 1440p at whole render sizes; at the
+/// same spot without FSR (the title's own upscaler) they do not. An earlier
+/// note here blamed the fractional size; that was wrong.
 pub(super) fn requested_scale() -> Result<Option<f32>> {
     scale_from(std::env::var("VICTORY_FSR_SCALE").ok().as_deref())
 }
@@ -210,7 +215,7 @@ pub(super) fn prepare_fsr_4k(
         tracing::warn!(
             scale,
             output = ?[output.0, output.1],
-            "FSR: the render size is not a whole number of pixels (the title drops the fraction; shadows flicker): pick VICTORY_FSR_SCALE so that it is, e.g. 0.75 into 2560x1440"
+            "FSR: the render size is not a whole number of pixels (the title drops the fraction, so the axes scale differently): pick VICTORY_FSR_SCALE so that it is, e.g. 0.75 into 2560x1440"
         );
     }
     Ok(())
@@ -242,7 +247,7 @@ mod tests {
         assert_eq!(render_size((2560, 1440), 0.5), [1280, 720]);
         assert_eq!(render_size((2560, 1440), 0.75), [1920, 1080]);
         assert_eq!(FsrPreset::Quality.render_size(), [2560, 1440]);
-        // Quality into 1440p is 1706.67 wide (its shadows flicker); 0.75 is whole.
+        // Quality into 1440p is 1706.67 wide; 0.75 is whole.
         assert!(!whole((2560, 1440), 2.0 / 3.0));
         assert!(whole((2560, 1440), 0.75));
         assert!(whole((2560, 1440), 0.5));
