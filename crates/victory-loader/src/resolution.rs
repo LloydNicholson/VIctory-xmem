@@ -342,7 +342,85 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
     // SAFETY: the caller's promise.
+    let forced = unsafe { series_s_sites(base, size) };
+    for (site, code) in forced {
+        asked.push((site, code, "Series S".to_owned()));
+    }
+    // SAFETY: the caller's promise.
     unsafe { write_all(base, size, asked) };
+}
+
+/// The title's is-Series-S check (cached `XSystemGetDeviceType() == 6`).
+pub(crate) const IS_SERIES_S: usize = 0x75140;
+
+/// The title's model tier (1 Series S, 2 Series X), from [`IS_SERIES_S`].
+pub(crate) const TIER: usize = 0x501ad20;
+
+/// Diagnostic (from victory-linux 0c909507): `VICTORY_SERIES_S_AT=<hex
+/// offset>,...` makes the title's calls of its is-Series-S check
+/// ([`IS_SERIES_S`]) at those offsets answer yes (`mov al, 1`; a tail jump
+/// answers and returns), and `VICTORY_TIER1_AT=...` its calls of the model
+/// tier ([`TIER`]) answer 1, to find which of them picks a behaviour (the
+/// HUD is laid out by console model: right for a 4K output on Series X,
+/// too big below it). Each offset must be a call (or jump) of that check,
+/// or it is said and left alone.
+///
+/// Tried for the HUD (2026-12-01, 2560x1440 output, weapon wheel in
+/// screenshots): all 69 calls of the is-Series-S check but the picker's
+/// (+0x7e9406) and the back buffer pool's (+0x247ad3e) at once: the title
+/// crashes ~12 s in. With the title's `uiOverlay` setting on (settings.xml
+/// `<video>`, a second UI plane, 2560x1440): alone, and with the pool and
+/// budget sites (+0x247ad3e, +0x2479694, +0xcc3938, +0xcc3be9) answered:
+/// no second plane presented, HUD unchanged. (+0x247ad3e picks a 82 MiB
+/// pool on Series S, 64 MiB else, then calls the plane-target maker
+/// +0x5eb2590.) What works: a 3840x2160 output (`VICTORY_OUTPUT`, with
+/// `VICTORY_RENDER_SCALE=0.5` the frame rate of the 1440p default).
+///
+/// # Safety
+/// As [`apply_asked`].
+#[cfg(windows)]
+unsafe fn series_s_sites(base: usize, size: usize) -> Vec<(&'static Site, Vec<u8>)> {
+    let mut out = Vec::new();
+    for (var, target, yes) in [
+        ("VICTORY_SERIES_S_AT", IS_SERIES_S, [0xb0u8, 0x01, 0x90, 0x90, 0x90]),
+        ("VICTORY_TIER1_AT", TIER, [0xb8, 0x01, 0x00, 0x00, 0x00]),
+    ] {
+        let list = std::env::var(var).unwrap_or_default();
+        for entry in list.split(',').filter(|s| !s.trim().is_empty()) {
+            let Ok(at) = usize::from_str_radix(entry.trim().trim_start_matches("0x"), 16) else {
+                eprintln!("VIctory: {var}: {entry} is not a hex offset");
+                continue;
+            };
+            if at + 5 > size {
+                eprintln!("VIctory: {var}: {at:#x} is outside the image");
+                continue;
+            }
+            // SAFETY: inside the image, which stays mapped.
+            let there = unsafe { std::slice::from_raw_parts((base + at) as *const u8, 5) };
+            let rel = i32::from_le_bytes([there[1], there[2], there[3], there[4]]);
+            let to = (at as i64) + 5 + i64::from(rel);
+            if !matches!(there[0], 0xe8 | 0xe9) || to != target as i64 {
+                eprintln!("VIctory: {var}: {at:#x} is not a call of +{target:#x}");
+                continue;
+            }
+            let code = match (there[0], target) {
+                (0xe9, TIER) => {
+                    eprintln!("VIctory: {var}: {at:#x} is a tail jump of the tier, left alone");
+                    continue;
+                }
+                (0xe9, _) => vec![0xb0, 0x01, 0xc3, 0xcc, 0xcc],
+                _ => yes.to_vec(),
+            };
+            let bytes: &'static [u8] = Box::leak(there.to_vec().into_boxed_slice());
+            let site: &'static Site = Box::leak(Box::new(Site {
+                at,
+                what: "a console check answered as on Series S",
+                bytes,
+            }));
+            out.push((site, code));
+        }
+    }
+    out
 }
 
 /// Only the output size `(w, h)` (one of [`MODES`]), none of the render
