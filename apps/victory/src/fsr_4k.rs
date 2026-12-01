@@ -71,10 +71,6 @@ impl FsrPreset {
 /// `VICTORY_FSR_OUTPUT` names another.
 pub(super) const STOCK_OUTPUT: (u32, u32) = (3840, 2160);
 
-/// `VICTORY_FSR_OUTPUT=<w>x<h>`: the output an FSR session upscales into,
-/// one of the title's modes (e.g. 2560x1440: the HUD keeps its 1440p size
-/// and the post-processing and the upscaling run at 1440p, not 4K). Unset:
-/// the stock 3840x2160.
 /// `VICTORY_FSR_SCALE=<s>`, 0.5 to 1.0: the share of the output an FSR
 /// session renders at, in place of its preset's (2/3, 1/1.7, 1/2). Pick
 /// one that gives a whole render size: into 2560x1440, the Quality preset's
@@ -106,6 +102,15 @@ pub(super) fn whole(output: (u32, u32), scale: f32) -> bool {
     [output.0, output.1].iter().all(|&size| (size as f32 * scale).fract() == 0.0)
 }
 
+/// `VICTORY_FSR_OUTPUT=<w>x<h>`: the output an FSR session upscales into,
+/// one of the title's modes (e.g. 2560x1440: the post-processing and the
+/// upscaling run at 1440p, not 4K). Unset: the stock 3840x2160.
+///
+/// Known: into 2560x1440 the HUD, menus and weapon wheel come out too big
+/// (seen with 1280x720 and 1920x1080 renders; normal into 4K, and normal at
+/// a 1440p output without FSR). Not the display the title is told of (4K
+/// either way). Likely the FSR path's "stock 4K frontend" lays the UI out for
+/// the 4K mode it requires; not found yet.
 pub(super) fn requested_output() -> Result<(u32, u32)> {
     output_from(std::env::var("VICTORY_FSR_OUTPUT").ok().as_deref())
 }
