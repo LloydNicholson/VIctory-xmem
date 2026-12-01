@@ -17,8 +17,14 @@ fi
 # this run only: a bind mount in the run's private mount namespace. Proton's
 # files are not touched; without the line, Proton's own server runs. Its
 # Wine ignores WINESERVER, hence the mount.
+# The server must be built for this very Proton release (its wineserver
+# protocol); a proton-version file beside the build (its `version`, copied
+# at build time) says which. Another release: Proton's own server runs.
 if [ -n "${PROTON_DIR:-}" ] && [ -n "${VICTORY_PROTON_WINESERVER:-}" ]; then
-  if [ -x "$VICTORY_PROTON_WINESERVER" ]; then
+  built_for=$(cat "$(dirname "$VICTORY_PROTON_WINESERVER")/../proton-version" 2>/dev/null)
+  if [ -x "$VICTORY_PROTON_WINESERVER" ] && [ "$built_for" != "$(cat "$PROTON_DIR/version" 2>/dev/null)" ]; then
+    echo "the patched wineserver was built for Proton '${built_for:-?}', this is '$(cat "$PROTON_DIR/version" 2>/dev/null)': Proton's own wineserver runs (rebuild it for this one)" >&2
+  elif [ -x "$VICTORY_PROTON_WINESERVER" ]; then
     mount --bind "$VICTORY_PROTON_WINESERVER" "$PROTON_DIR/files/bin/wineserver" || exit 1
     echo "wineserver: $VICTORY_PROTON_WINESERVER in place of Proton's (this run only)" >&2
   else
