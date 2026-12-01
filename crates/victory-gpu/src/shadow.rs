@@ -242,6 +242,17 @@ fn wide_threads() -> usize {
         .clamp(2, 6)
 }
 
+/// Whether [`wide`]'s threads run at the lowest priority
+/// (`VICTORY_WIDE_LOWEST`, on unless `0`). At normal, Wine's nice -5, they
+/// stood level with seventeen of the title's threads, and while driving fast
+/// (texture refreshes up to 30 MB a frame) took the CPU from them: on a
+/// Ryzen 7 5700X, 13.7 fps against 16.6 at the lowest (nice 0), the same
+/// session and route (run play-20261201-2240, two 40 s drives).
+fn wide_lowest() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_LOWEST").is_none_or(|v| v != "0"))
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -255,6 +266,15 @@ fn workers() -> &'static Workers {
                 .name(format!("victory-wide-{i}"))
                 .spawn(move || {
                     crate::cores::keep_on_fast_cores("victory-wide");
+                    if wide_lowest() {
+                        // SAFETY: a plain call on our own thread.
+                        unsafe {
+                            windows_sys::Win32::System::Threading::SetThreadPriority(
+                                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                                windows_sys::Win32::System::Threading::THREAD_PRIORITY_LOWEST,
+                            );
+                        }
+                    }
                     let workers = WORKERS.get().expect("made above");
                     loop {
                         let job = {
