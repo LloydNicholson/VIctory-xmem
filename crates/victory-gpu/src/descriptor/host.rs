@@ -542,6 +542,23 @@ pub(crate) struct Spans {
 /// none starts closer than 0x2000 to the one before it.)
 const HEAD: u64 = 4096;
 
+/// Whether the head a texture owns in [`Spans::note`] is at most the
+/// texture's own length (on; `VICTORY_STALE_HEAD_FIT=0`: always [`HEAD`], as
+/// before).
+///
+/// With a whole 4 KiB each, the title's materials' palettes (textures of one
+/// dimension, a kilobyte or less, packed one after the other) made each
+/// other stale as the title wrote them into its frame allocator's slots for
+/// every frame's draws: their slots were made null. The mesh programs of
+/// buildings take their vertex colour from such a palette, read by index;
+/// with nothing there it was zero, and those buildings' walls drew black.
+/// Ported from victory-linux e47bb990 (black in every run without, in none
+/// with: 2 + 3 alternated).
+fn head_fit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_STALE_HEAD_FIT").map_or(true, |v| v != "0"))
+}
+
 impl Spans {
     /// The bytes of title memory a placed texture with the resource
     /// description `desc` takes (`crate::resource::placed_bytes`).
@@ -598,6 +615,15 @@ impl Spans {
         let clashing: Vec<u64> = self
             .by_start
             .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
+            // The head a texture owns is no longer than the texture
+            // ([`head_fit`]).
+            .filter(|(at, span)| {
+                let (at, old_end) = (**at, span.0);
+                let head = |from: u64, to: u64| HEAD.min(to.saturating_sub(from)).max(1);
+                !head_fit()
+                    || (at <= start && start < at.saturating_add(head(at, old_end)))
+                    || (start <= at && at < start.saturating_add(head(start, end)))
+            })
             .map(|(at, _)| *at)
             .collect();
         let mut stale = Vec::new();
@@ -5820,6 +5846,27 @@ mod tests {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    /// The materials' palettes: textures of a kilobyte, one right after the
+    /// other, each written again and again: each keeps its slots
+    /// ([`head_fit`]; with whole 4 KiB heads they made each other stale).
+    #[test]
+    fn small_textures_side_by_side_stay() {
+        let mut spans = Spans::default();
+        let at = 0xd_9933_8000u64;
+        for round in 0..3 {
+            for k in 0..8u64 {
+                let start = at + k * 0x400;
+                assert!(spans.note(100 * round + k as u32, start, start + 0x400, true).is_empty(), "palette {k}");
+            }
+        }
+        // The same start with another length still replaces it, and a
+        // longer texture there the next one inside its own first bytes too.
+        // (Every slot each was written from in the rounds.)
+        let mut stale = spans.note(999, at, at + 0x800, true);
+        stale.sort_unstable();
+        assert_eq!(stale, [0, 1, 100, 101, 200, 201]);
     }
 
     /// Textures of which only the smallest levels are held, packed into
