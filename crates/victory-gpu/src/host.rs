@@ -3339,6 +3339,11 @@ fn read_backs(list: &HostList) {
     }
     crate::texback::land(std::mem::take(&mut deferred.texture_backs));
     for (buffer, at, [row, rows, pitch]) in &deferred.backs {
+        crate::list_watch::note(
+            crate::list_watch::Kind::ReadBack,
+            *at,
+            rows.saturating_sub(1) * pitch + row,
+        );
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the

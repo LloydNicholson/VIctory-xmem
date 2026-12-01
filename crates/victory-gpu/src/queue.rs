@@ -354,6 +354,8 @@ impl Written {
         };
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::timeline::told("written when its list had run", at as usize, value);
+        #[cfg(windows)]
+        crate::list_watch::note(crate::list_watch::Kind::QueueWrite, at as usize, bytes);
         // SAFETY: the title names writable GPU memory (unified with ours).
         unsafe {
             if bytes == 4 {

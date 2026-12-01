@@ -393,6 +393,7 @@ pub fn bound_run(at: usize, most: usize) -> usize {
 }
 
 pub fn put(at: usize, data: &[u8]) -> bool {
+    crate::list_watch::note(crate::list_watch::Kind::LazyPut, at, data.len());
     data.is_empty() || unsafe { crate::safecopy::copy(at as *mut u8, data.as_ptr(), data.len()) }
 }
 
@@ -732,6 +733,7 @@ pub(crate) fn retire(at: usize) -> bool {
     if kept {
         uncount(NOW_REAL);
         count(RETIRED, 1);
+        crate::list_watch::note(crate::list_watch::Kind::Retire, page << 16, K64);
     }
     kept
 }

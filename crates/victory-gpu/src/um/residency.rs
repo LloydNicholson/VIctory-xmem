@@ -321,14 +321,44 @@ fn place(paged: &Paged, first: usize, n: usize, card: bool, later: bool) -> bool
     }
     for index in first..first + n {
         placed(paged, index, card);
+        if crate::list_watch::on() {
+            let kind = if card {
+                crate::list_watch::Kind::MoveUp
+            } else {
+                crate::list_watch::Kind::MoveDown
+            };
+            for view in paged.views_of(index) {
+                crate::list_watch::note(kind, view, K64);
+            }
+        }
     }
     true
+}
+
+/// The page mover's state of the page at `at`, for diagnostics.
+pub(crate) fn describe(at: usize) -> String {
+    let Some((id, index)) = forward(at >> 16) else {
+        return "in no paged pool".into();
+    };
+    let Some(paged) = pool(id).filter(|p| index < p.pages()) else {
+        return format!("pool {id} page {index}, pool gone");
+    };
+    let flags = paged.flags[index].load(Ordering::Relaxed);
+    format!(
+        "pool {id} page {index}: on card {}, retired {}, touched {}, strikes {}, combined {}",
+        flags & ON_CARD != 0,
+        flags & RETIRED != 0,
+        flags & TOUCHED != 0,
+        (flags & STRIKES) >> 4,
+        paged.combined.load(Ordering::Relaxed)
+    )
 }
 
 pub(super) fn touched(at: usize) {
     let Some((id, index)) = forward(at >> 16) else {
         return;
     };
+    crate::list_watch::note(crate::list_watch::Kind::Touched, at, 1);
     let Some(paged) = pool(id).filter(|p| index < p.pages()) else {
         return;
     };

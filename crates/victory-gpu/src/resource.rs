@@ -997,6 +997,12 @@ impl Memory {
         let attributes = resource_attributes(info, heap_kind);
         let ptr =
             NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
+        #[cfg(windows)]
+        crate::list_watch::note(
+            crate::list_watch::Kind::ResourceZero,
+            ptr.as_ptr() as usize,
+            layout.size(),
+        );
         // SAFETY: the allocator handed out `size` bytes.
         unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
         Ok(Memory {

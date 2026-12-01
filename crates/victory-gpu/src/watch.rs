@@ -952,6 +952,7 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    crate::list_watch::note(crate::list_watch::Kind::Wrote, at, len);
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
     if len == 0 || !journal().kept {
@@ -2564,6 +2565,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    crate::list_watch::note(crate::list_watch::Kind::Writing, at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if PROTECTED.any(at / BLOCK, last) {
@@ -2611,6 +2613,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    crate::list_watch::note(crate::list_watch::Kind::KernelWriting, at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -2652,6 +2655,7 @@ pub(crate) fn card_wrote(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    crate::list_watch::note(crate::list_watch::Kind::CardWrote, at, len);
     let end = at.saturating_add(len);
     let first = at / BLOCK;
     let last = end.div_ceil(BLOCK);
