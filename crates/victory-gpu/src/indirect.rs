@@ -151,7 +151,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        // MESH_X (`mesh_x`): y and z are not read, as the console does not
+        // (the title leaves them 0 in some records it means to run).
+        g = uint3(min(g.x, 65535u), MESH_X ? 1u : min(g.y, 1u), MESH_X ? 1u : min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -315,15 +317,26 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
 /// records a frame are refused.
 const REST: u32 = 1;
 
+/// Whether an indirect mesh record runs as `(x, 1, 1)` whatever its y and z
+/// hold (`VICTORY_MESH_X_ONLY=1`), as a direct mesh dispatch does here
+/// (`crate::draw`) and as the console runs them: its mesh dispatches are
+/// one-dimensional. The near ground's per-tile terrain records (title compute
+/// d4138679ab986ea5) hold `[n, 0, 0]`; kept as `min(y, 1)` they ran empty and
+/// the sand near the player had no colour. From victory-linux b9f8f3a4.
+pub(crate) fn mesh_x() -> u32 {
+    u32::from(std::env::var("VICTORY_MESH_X_ONLY").is_ok_and(|v| v == "1"))
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let parallel = true;
     let source = &format!(
-        "#define WIDEST {}u\n#define REST {}\n#define PREFIX {}\n{source}",
+        "#define WIDEST {}u\n#define REST {}\n#define PREFIX {}\n#define MESH_X {}\n{source}",
         widest(amd(device)),
         REST,
-        u8::from(parallel)
+        u8::from(parallel),
+        mesh_x()
     );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;

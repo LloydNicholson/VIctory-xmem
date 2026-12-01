@@ -96,8 +96,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[2] = 0;
             }
             asked = record[0];
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
+            // MESH_X (`super::mesh_x`): y and z are not read.
+            record[1] = MESH_X ? 1u : min(record[1], 1u);
+            record[2] = MESH_X ? 1u : min(record[2], 1u);
             cost = record[0] * record[1] * record[2] * 128u;
         }
         cost *= job.x >> 16;

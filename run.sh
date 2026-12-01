@@ -23,6 +23,9 @@ for dev in /sys/bus/pci/devices/*; do
 done
 for k in $(env | grep -o '^VICTORY_[A-Z0-9_]*'); do unset "$k"; done
 export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1
+# Indirect mesh records run as (x, 1, 1), as the console runs them: the sand
+# near the player draws (VICTORY_MESH_X_ONLY=0 in run.conf: not).
+export VICTORY_MESH_X_ONLY=1
 mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
 export VICTORY_GAME_DIR=$(win "$GAME") VICTORY_CACHE_DIR=$(win "$state/cache") VICTORY_DATA_DIR=$(win "$state/data")
