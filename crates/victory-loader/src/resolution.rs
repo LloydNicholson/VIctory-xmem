@@ -65,7 +65,7 @@ pub(crate) fn asked_output() -> Option<(u32, u32)> {
     size
 }
 
-pub(crate) fn parse_output(spec: &str) -> Option<(u32, u32)> {
+pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
     let (w, h) = spec.trim().split_once(['x', 'X'])?;
     let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
     MODES.contains(&size).then_some(size)
@@ -329,11 +329,8 @@ pub(crate) unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
-    if let Some((w, h)) = asked_output() {
-        asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
-        if (w, h) != (3840, 2160) {
-            asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
-        }
+    if let Some(size) = asked_output() {
+        output_sites(&mut asked, size);
     }
     if let Some(s) = asked_render_scale() {
         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
@@ -344,6 +341,40 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
+    // SAFETY: the caller's promise.
+    unsafe { write_all(base, size, asked) };
+}
+
+/// Only the output size `(w, h)` (one of [`MODES`]), none of the render
+/// scale or upscaler switches: for an FSR session (`VICTORY_FSR_OUTPUT`),
+/// whose own patch picks the FidelityFX upscaler and its scale. The title
+/// takes its render size from the output size times that scale, so an FSR
+/// preset into 2560x1440 renders at the preset's share of 1440p.
+///
+/// # Safety
+/// As [`apply_asked`].
+#[cfg(windows)]
+pub unsafe fn apply_output(base: usize, size: usize, output: (u32, u32)) {
+    let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
+    output_sites(&mut asked, output);
+    // SAFETY: the caller's promise.
+    unsafe { write_all(base, size, asked) };
+}
+
+/// The output size's sites: the settings' size, and the back buffer pool's
+/// left-over check for any size but the stock 3840x2160.
+#[cfg(windows)]
+fn output_sites(asked: &mut Vec<(&'static Site, Vec<u8>, String)>, (w, h): (u32, u32)) {
+    asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
+    if (w, h) != (3840, 2160) {
+        asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+    }
+}
+
+/// # Safety
+/// As [`apply_asked`].
+#[cfg(windows)]
+unsafe fn write_all(base: usize, size: usize, asked: Vec<(&Site, Vec<u8>, String)>) {
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &code) };

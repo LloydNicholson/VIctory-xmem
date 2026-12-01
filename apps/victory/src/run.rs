@@ -58,6 +58,7 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let fsr = fsr_4k::FsrPreset::requested()?;
+    let fsr_output = fsr_4k::requested_output()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -76,7 +77,7 @@ pub fn run(
             matches!(console, Console::SeriesX),
             "FSR 4K requires Series X mode"
         );
-        fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
+        fsr_4k::prepare_fsr_4k(&mut prepared, preset, fsr_output)?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
             "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
         )?;
@@ -86,7 +87,12 @@ pub fn run(
             .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
-        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
+        unsafe {
+            std::env::set_var(
+                "VICTORY_DISPLAY_MODE",
+                format!("{}x{}", fsr_output.0, fsr_output.1),
+            )
+        };
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
@@ -273,6 +279,15 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+    }
+    // An FSR session into another output than the stock 4K
+    // (VICTORY_FSR_OUTPUT): only the output size; the FSR patch picked the
+    // upscaler and its scale.
+    #[cfg(windows)]
+    if execute && fsr.is_some() && fsr_output != fsr_4k::STOCK_OUTPUT {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::resolution::apply_output(image.base(), size, fsr_output) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
