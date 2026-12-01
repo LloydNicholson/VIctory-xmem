@@ -788,58 +788,8 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// buffer. (They were taken as 1 MiB: 1,452 of the 2,021 mesh vertex streams of
 /// a cutscene frame reach further, and what lay past the first megabyte was
 /// never brought up to date - meshes without bodies, exploded triangles.
-/// How far past its address a root view's host copy reaches at least
-/// (`VICTORY_ROOT_REACH_KB`, default 4096; 0: as far as the copy found for
-/// the address alone, as before).
-fn root_reach() -> u64 {
-    static REACH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *REACH.get_or_init(|| {
-        std::env::var("VICTORY_ROOT_REACH_KB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(4096)
-            << 10
-    })
-}
-
-/// Root views made to reach further ([`root_window`]) since the start.
-pub(crate) static ROOT_REACHED: AtomicU64 = AtomicU64::new(0);
-
-/// The host copy a root view at `address` reads: one that reaches at least
-/// [`root_reach`] past it where the copy found for the address alone ends
-/// sooner. A root view has no size; outside the title's buffer objects the
-/// copy found for one byte is the address's 4 MiB window, which ends at the
-/// next 4 MiB line, and the view was bound to what was left of it, reads past
-/// that returning zeros. The tattoo shop's decoration bake reads its geometry
-/// through one: with its buffer 0x40000-0x60000 bytes before a line, the bake
-/// drew nothing and the tattoo came out bare (with 0x150000 and more left, it
-/// was right, in every bake of six runs). From victory-linux 58f730b7.
-fn root_window(address: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
-    let shadow = crate::shadow::find(address, 1)?;
-    let reach = root_reach();
-    if reach == 0 || shadow.left(address) >= reach {
-        return Some(shadow);
-    }
-    match crate::shadow::find(address, reach) {
-        Some(longer) if longer.left(address) > shadow.left(address) => {
-            let n = ROOT_REACHED.fetch_add(1, Ordering::Relaxed) + 1;
-            if n == 1 || n.is_power_of_two() && n >= 1024 {
-                tracing::info!(
-                    so_far = n,
-                    address = format_args!("{address:#x}"),
-                    left = shadow.left(address),
-                    now = longer.left(address),
-                    "a root view's host copy ended soon after its address: one that reaches further is bound (VICTORY_ROOT_REACH_KB)"
-                );
-            }
-            Some(longer)
-        }
-        _ => Some(shadow),
-    }
-}
-
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
-    let shadow = if srv { root_window(address)? } else { crate::shadow::find(address, 1)? };
+    let shadow = crate::shadow::find(address, 1)?;
     let len = if srv {
         shadow.left(address)
     } else {
@@ -2785,7 +2735,7 @@ impl State {
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
-                let shadow = address.and_then(|a| root_window(a).map(|s| (a, s)));
+                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
