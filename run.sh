@@ -58,6 +58,11 @@ if [ ! -f /proc/self/fd/1 ]; then
   ln -sfn "$log" "$state/run/last.log"
   exec > >(tee "$log") 2>&1
 fi
+# A window with what happens before the title's own opens (tools/progress.sh).
+# $$ stays the run's process through the execs below.
+if [ "$mode" = play ] && [ "${VICTORY_PROGRESS:-1}" != 0 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+  setsid "$root/tools/progress.sh" "${log:-$(readlink -f /proc/self/fd/1)}" "$$" "um-$mode-$$" </dev/null >/dev/null 2>&1 &
+fi
 echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe"
 cd "$root"
 case "$mode" in
