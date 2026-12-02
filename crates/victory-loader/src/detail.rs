@@ -90,13 +90,8 @@ pub(crate) const SHADOW_RES: Site = Site {
     at: 0x1ce8bb0,
     what: "shadow map resolution",
     bytes: &[
-        0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20,
-        0xbe, 0x00, 0x04, 0x00, 0x00,
-        0x83, 0xfa, 0x03,
-        0x77, 0x0d,
-        0x89, 0xd0,
-        0x4c, 0x8d, 0x15, 0x2e, 0x64, 0x6f, 0x04,
-        0x41, 0x8b, 0x34, 0x82,
+        0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0xbe, 0x00, 0x04, 0x00, 0x00, 0x83, 0xfa, 0x03,
+        0x77, 0x0d, 0x89, 0xd0, 0x4c, 0x8d, 0x15, 0x2e, 0x64, 0x6f, 0x04, 0x41, 0x8b, 0x34, 0x82,
         0x48, 0x8b, 0x7c, 0x24, 0x60,
     ],
 };
@@ -127,8 +122,7 @@ pub(crate) const SHADOW_GRASS_CALL: Site = Site {
     at: 0x22436f4,
     what: "grass shadows quality",
     bytes: &[
-        0x8b, 0x8e, 0x54, 0x01, 0x00, 0x00,
-        0xe8, 0x11, 0x81, 0x68, 0x03,
+        0x8b, 0x8e, 0x54, 0x01, 0x00, 0x00, 0xe8, 0x11, 0x81, 0x68, 0x03,
     ],
 };
 
@@ -137,12 +131,9 @@ pub(crate) const SHADOW_ALPHA_PARTICLE: Site = Site {
     at: 0x5ad0a73,
     what: "alpha-tinted & particle shadows",
     bytes: &[
-        0x8a, 0x8e, 0x50, 0x01, 0x00, 0x00,
-        0xe8, 0xf2, 0x4e, 0x53, 0xfa,
-        0x88, 0x05, 0xa1, 0xc3, 0xa0, 0x02,
-        0x45, 0x31, 0xc9,
-        0x8a, 0x86, 0x59, 0x01, 0x00, 0x00,
-        0x88, 0x05, 0xa1, 0xc3, 0xa0, 0x02,
+        0x8a, 0x8e, 0x50, 0x01, 0x00, 0x00, 0xe8, 0xf2, 0x4e, 0x53, 0xfa, 0x88, 0x05, 0xa1, 0xc3,
+        0xa0, 0x02, 0x45, 0x31, 0xc9, 0x8a, 0x86, 0x59, 0x01, 0x00, 0x00, 0x88, 0x05, 0xa1, 0xc3,
+        0xa0, 0x02,
     ],
 };
 
@@ -151,16 +142,9 @@ pub(crate) const VOLUMETRIC_RES: Site = Site {
     at: 0x1c9bea0,
     what: "volumetric/reflection map resolution",
     bytes: &[
-        0x31, 0xc0,
-        0x85, 0xc9,
-        0xb9, 0x80, 0x00, 0x00, 0x00,
-        0xc6, 0x05, 0xc4, 0x8b, 0x8b, 0x06, 0x01,
-        0x0f, 0x9f, 0xc0,
-        0xc4, 0xe2, 0x79, 0xf7, 0xc9,
-        0x89, 0x05, 0x82, 0x57, 0x8b, 0x06,
-        0x83, 0xc0, 0x07,
-        0x89, 0x0d, 0x61, 0x57, 0x8b, 0x06,
-        0x89, 0x05, 0x5f, 0x57, 0x8b, 0x06,
+        0x31, 0xc0, 0x85, 0xc9, 0xb9, 0x80, 0x00, 0x00, 0x00, 0xc6, 0x05, 0xc4, 0x8b, 0x8b, 0x06,
+        0x01, 0x0f, 0x9f, 0xc0, 0xc4, 0xe2, 0x79, 0xf7, 0xc9, 0x89, 0x05, 0x82, 0x57, 0x8b, 0x06,
+        0x83, 0xc0, 0x07, 0x89, 0x0d, 0x61, 0x57, 0x8b, 0x06, 0x89, 0x05, 0x5f, 0x57, 0x8b, 0x06,
         0xc3,
     ],
 };
@@ -170,9 +154,7 @@ pub(crate) const VOL_RAYMARCH_CALL: Site = Site {
     at: 0x22436c7,
     what: "volumetrics raymarch quality",
     bytes: &[
-        0x8b, 0x8e, 0x94, 0x01, 0x00, 0x00,
-        0xc5, 0xf8, 0x77,
-        0xe8, 0xcb, 0x44, 0xc9, 0x03,
+        0x8b, 0x8e, 0x94, 0x01, 0x00, 0x00, 0xc5, 0xf8, 0x77, 0xe8, 0xcb, 0x44, 0xc9, 0x03,
     ],
 };
 
@@ -181,8 +163,7 @@ pub(crate) const VOL_LIGHT_CALL: Site = Site {
     at: 0x22436d5,
     what: "volumetrics lighting quality",
     bytes: &[
-        0x8b, 0x8e, 0x90, 0x01, 0x00, 0x00,
-        0xe8, 0xd0, 0x44, 0xc9, 0x03,
+        0x8b, 0x8e, 0x90, 0x01, 0x00, 0x00, 0xe8, 0xd0, 0x44, 0xc9, 0x03,
     ],
 };
 
@@ -191,8 +172,7 @@ pub(crate) const TREE_TESS_CALL: Site = Site {
     at: 0x22436e9,
     what: "tree tessellation",
     bytes: &[
-        0x8a, 0x8e, 0x7c, 0x01, 0x00, 0x00,
-        0xe8, 0x8c, 0x82, 0xc7, 0x03,
+        0x8a, 0x8e, 0x7c, 0x01, 0x00, 0x00, 0xe8, 0x8c, 0x82, 0xc7, 0x03,
     ],
 };
 
@@ -201,8 +181,7 @@ pub(crate) const TREE_QUAL_1_CALL: Site = Site {
     at: 0x22436ff,
     what: "tree quality (primary)",
     bytes: &[
-        0x8b, 0x8e, 0x78, 0x01, 0x00, 0x00,
-        0xe8, 0x66, 0x41, 0xc7, 0x03,
+        0x8b, 0x8e, 0x78, 0x01, 0x00, 0x00, 0xe8, 0x66, 0x41, 0xc7, 0x03,
     ],
 };
 
@@ -211,8 +190,7 @@ pub(crate) const TREE_QUAL_2_CALL: Site = Site {
     at: 0x2243715,
     what: "tree quality (secondary)",
     bytes: &[
-        0x8b, 0x8e, 0x78, 0x01, 0x00, 0x00,
-        0xe8, 0x70, 0x82, 0xc7, 0x03,
+        0x8b, 0x8e, 0x78, 0x01, 0x00, 0x00, 0xe8, 0x70, 0x82, 0xc7, 0x03,
     ],
 };
 
@@ -221,8 +199,7 @@ pub(crate) const FOLIAGE_LOD_TIER: Site = Site {
     at: 0x224370a,
     what: "foliage distance tier",
     bytes: &[
-        0x8b, 0x8e, 0x80, 0x01, 0x00, 0x00,
-        0xe8, 0xbb, 0x41, 0xc7, 0x03,
+        0x8b, 0x8e, 0x80, 0x01, 0x00, 0x00, 0xe8, 0xbb, 0x41, 0xc7, 0x03,
     ],
 };
 
@@ -231,9 +208,8 @@ pub(crate) const TESS_DEEPSURF_CALL: Site = Site {
     at: 0x2243738,
     what: "tessellation & deepsurface quality",
     bytes: &[
-        0x8b, 0x8e, 0x80, 0x00, 0x00, 0x00,
-        0x8b, 0x96, 0xb8, 0x00, 0x00, 0x00,
-        0xe8, 0xb7, 0x42, 0x3c, 0x00,
+        0x8b, 0x8e, 0x80, 0x00, 0x00, 0x00, 0x8b, 0x96, 0xb8, 0x00, 0x00, 0x00, 0xe8, 0xb7, 0x42,
+        0x3c, 0x00,
     ],
 };
 
@@ -242,9 +218,7 @@ pub(crate) const SUBSYSTEM_ITER_TIER: Site = Site {
     at: 0x2243767,
     what: "subsystem iteration-count tier",
     bytes: &[
-        0x8b, 0x4e, 0x60,
-        0x8b, 0x96, 0xd0, 0x00, 0x00, 0x00,
-        0xe8, 0x4b, 0x58, 0x79, 0x03,
+        0x8b, 0x4e, 0x60, 0x8b, 0x96, 0xd0, 0x00, 0x00, 0x00, 0xe8, 0x4b, 0x58, 0x79, 0x03,
     ],
 };
 
@@ -255,18 +229,10 @@ pub(crate) const WORLD_LOD_DIST_SCALE: Site = Site {
     at: 0x4fd06cb,
     what: "world LOD distance scale",
     bytes: &[
-        0xc5, 0xfa, 0x10, 0x0d, 0x51, 0x37, 0x48, 0x02,
-        0x48, 0x8b, 0x07,
-        0xc5, 0xf2, 0x59, 0xc9,
-        0xc5, 0xf2, 0x59, 0xc8,
-        0xc5, 0xfa, 0x11, 0x08,
-        0xc5, 0xfa, 0x10, 0x0d, 0x3e, 0x37, 0x48, 0x02,
-        0xc5, 0xf2, 0x59, 0xc9,
-        0xc5, 0xf2, 0x59, 0xc8,
-        0xc5, 0xfa, 0x11, 0x48, 0x04,
-        0xc5, 0xfa, 0x10, 0x0d, 0x2d, 0x37, 0x48, 0x02,
-        0xc5, 0xf2, 0x59, 0xc9,
-        0xc5, 0xf2, 0x59, 0xc0,
+        0xc5, 0xfa, 0x10, 0x0d, 0x51, 0x37, 0x48, 0x02, 0x48, 0x8b, 0x07, 0xc5, 0xf2, 0x59, 0xc9,
+        0xc5, 0xf2, 0x59, 0xc8, 0xc5, 0xfa, 0x11, 0x08, 0xc5, 0xfa, 0x10, 0x0d, 0x3e, 0x37, 0x48,
+        0x02, 0xc5, 0xf2, 0x59, 0xc9, 0xc5, 0xf2, 0x59, 0xc8, 0xc5, 0xfa, 0x11, 0x48, 0x04, 0xc5,
+        0xfa, 0x10, 0x0d, 0x2d, 0x37, 0x48, 0x02, 0xc5, 0xf2, 0x59, 0xc9, 0xc5, 0xf2, 0x59, 0xc0,
         0xc5, 0xfa, 0x11, 0x40, 0x08,
     ],
 };
@@ -490,14 +456,26 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     {
         let mut code = SHADOW_CASCADE_COUNT.bytes.to_vec();
         code[6..10].copy_from_slice(&cascades.to_le_bytes());
-        asked.push((&SHADOW_CASCADE_COUNT, code, format!("{cascades}"), Vec::new()));
+        asked.push((
+            &SHADOW_CASCADE_COUNT,
+            code,
+            format!("{cascades}"),
+            Vec::new(),
+        ));
     }
-    if std::env::var("VICTORY_SHADOW_DIST")
-        .ok()
-        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "low" | "min" | "off"))
-    {
+    if std::env::var("VICTORY_SHADOW_DIST").ok().is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "0" | "low" | "min" | "off"
+        )
+    }) {
         let zero_xmm0 = vec![0xc5, 0xf8, 0x57, 0xc0, 0x90, 0x90, 0x90, 0x90];
-        asked.push((&SHADOW_DIST_EXT, zero_xmm0.clone(), "min".into(), Vec::new()));
+        asked.push((
+            &SHADOW_DIST_EXT,
+            zero_xmm0.clone(),
+            "min".into(),
+            Vec::new(),
+        ));
         asked.push((&SHADOW_DIST_CASCADES, zero_xmm0, "min".into(), Vec::new()));
     }
     let ecx_imm = |site: &Site, tier: u32| -> Vec<u8> {
@@ -509,13 +487,28 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     };
     if std::env::var("VICTORY_GRASS_SHADOWS")
         .ok()
-        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "low" | "false"))
+        .is_some_and(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "low" | "false"
+            )
+        })
     {
-        asked.push((&SHADOW_GRASS_CALL, ecx_imm(&SHADOW_GRASS_CALL, 0), "off".into(), Vec::new()));
+        asked.push((
+            &SHADOW_GRASS_CALL,
+            ecx_imm(&SHADOW_GRASS_CALL, 0),
+            "off".into(),
+            Vec::new(),
+        ));
     }
     if std::env::var("VICTORY_SHADOW_EXTRAS")
         .ok()
-        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+        .is_some_and(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false"
+            )
+        })
     {
         let mut code = SHADOW_ALPHA_PARTICLE.bytes.to_vec();
         code[0..6].copy_from_slice(&[0xb1, 0x00, 0x90, 0x90, 0x90, 0x90]);
@@ -524,7 +517,12 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
     if std::env::var("VICTORY_LOW_VOLUMETRIC")
         .ok()
-        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "on" | "low" | "128"))
+        .is_some_and(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "low" | "128"
+            )
+        })
     {
         let mut code = VOLUMETRIC_RES.bytes.to_vec();
         code[16..19].copy_from_slice(&[0x90, 0x90, 0x90]);
@@ -540,40 +538,68 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             _ => None,
         })
     {
-        asked.push((&VOL_RAYMARCH_CALL, ecx_imm(&VOL_RAYMARCH_CALL, tier), format!("{tier}"), Vec::new()));
-        asked.push((&VOL_LIGHT_CALL, ecx_imm(&VOL_LIGHT_CALL, tier), format!("{tier}"), Vec::new()));
+        asked.push((
+            &VOL_RAYMARCH_CALL,
+            ecx_imm(&VOL_RAYMARCH_CALL, tier),
+            format!("{tier}"),
+            Vec::new(),
+        ));
+        asked.push((
+            &VOL_LIGHT_CALL,
+            ecx_imm(&VOL_LIGHT_CALL, tier),
+            format!("{tier}"),
+            Vec::new(),
+        ));
     }
-    if std::env::var("VICTORY_TREE_TESS")
-        .ok()
-        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
-    {
+    if std::env::var("VICTORY_TREE_TESS").ok().is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false"
+        )
+    }) {
         let mut code = TREE_TESS_CALL.bytes.to_vec();
         code[0..6].copy_from_slice(&[0xb1, 0x00, 0x90, 0x90, 0x90, 0x90]);
         asked.push((&TREE_TESS_CALL, code, "off".into(), Vec::new()));
     }
-    if let Some(tier) = std::env::var("VICTORY_TREE_QUALITY")
-        .ok()
-        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+    if let Some(tier) = std::env::var("VICTORY_TREE_QUALITY").ok().and_then(|s| {
+        match s.trim().to_ascii_lowercase().as_str() {
             "0" | "low" => Some(0u32),
             "1" | "med" => Some(1),
             "2" | "high" => Some(2),
             "3" | "ultra" => Some(3),
             _ => None,
-        })
-    {
-        asked.push((&TREE_QUAL_1_CALL, ecx_imm(&TREE_QUAL_1_CALL, tier), format!("{tier}"), Vec::new()));
-        asked.push((&TREE_QUAL_2_CALL, ecx_imm(&TREE_QUAL_2_CALL, tier), format!("{tier}"), Vec::new()));
+        }
+    }) {
+        asked.push((
+            &TREE_QUAL_1_CALL,
+            ecx_imm(&TREE_QUAL_1_CALL, tier),
+            format!("{tier}"),
+            Vec::new(),
+        ));
+        asked.push((
+            &TREE_QUAL_2_CALL,
+            ecx_imm(&TREE_QUAL_2_CALL, tier),
+            format!("{tier}"),
+            Vec::new(),
+        ));
     }
     if std::env::var("VICTORY_FOLIAGE_TIER")
         .ok()
         .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "low" | "off"))
     {
-        asked.push((&FOLIAGE_LOD_TIER, ecx_imm(&FOLIAGE_LOD_TIER, 0), "0".into(), Vec::new()));
+        asked.push((
+            &FOLIAGE_LOD_TIER,
+            ecx_imm(&FOLIAGE_LOD_TIER, 0),
+            "0".into(),
+            Vec::new(),
+        ));
     }
-    if std::env::var("VICTORY_TESS_LOW")
-        .ok()
-        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "on" | "low" | "true"))
-    {
+    if std::env::var("VICTORY_TESS_LOW").ok().is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "low" | "true"
+        )
+    }) {
         let mut code = TESS_DEEPSURF_CALL.bytes.to_vec();
         code[0..6].copy_from_slice(&[0xb9, 0x00, 0x00, 0x00, 0x00, 0x90]);
         code[6..12].copy_from_slice(&[0xba, 0x00, 0x00, 0x00, 0x00, 0x90]);
@@ -592,7 +618,8 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         .and_then(|s| s.trim().parse::<f32>().ok())
         .filter(|s| s.is_finite() && (0.05..1.0).contains(s))
     {
-        let table_disp = (WORLD_LOD_TABLE_RVA as i64 - (WORLD_LOD_DIST_SCALE.at + 26) as i64) as i32;
+        let table_disp =
+            (WORLD_LOD_TABLE_RVA as i64 - (WORLD_LOD_DIST_SCALE.at + 26) as i64) as i32;
         let scale_sq = scale * scale;
         let mut code = Vec::with_capacity(WORLD_LOD_DIST_SCALE.bytes.len());
         code.push(0xb8);
@@ -608,7 +635,12 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         code.extend_from_slice(&[0xc5, 0xf8, 0x13, 0x08]);
         code.extend_from_slice(&[0xc4, 0xe3, 0x79, 0x17, 0x48, 0x08, 0x02]);
         code.resize(WORLD_LOD_DIST_SCALE.bytes.len(), 0x90);
-        asked.push((&WORLD_LOD_DIST_SCALE, code, format!("{scale:.2}"), Vec::new()));
+        asked.push((
+            &WORLD_LOD_DIST_SCALE,
+            code,
+            format!("{scale:.2}"),
+            Vec::new(),
+        ));
     }
     let mut held = Vec::new();
     for (site, code, value, globals) in asked {
