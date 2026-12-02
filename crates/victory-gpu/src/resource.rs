@@ -1478,11 +1478,7 @@ fn want_level_in(this: This, first: u32, asked: Asked) {
             Growth::Park => {
                 if park_once(&host.small_first) {
                     crate::vram::SMALL_FIRST[3].fetch_add(1, Relaxed);
-                    let parked = (r.data() as u64, host.clone());
-                    GROW_PARKED
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(parked);
+                    park(r.data() as u64, host);
                 }
                 return;
             }
@@ -1785,11 +1781,10 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
                 && !r.host.copy_destination.load(Relaxed)
                 && !crate::texture::host_wrote(this as usize)
             {
-                let small = small_level(&r.desc);
-                if small > base {
-                    base = small;
-                    made_small = true;
-                }
+                // (The levels views ask for never go past the first page's:
+                // a view from there gives a copy that is small already.)
+                base = base.max(small_level(&r.desc));
+                made_small = true;
             }
         }
         let texture = match fit {
@@ -2575,7 +2570,7 @@ fn park_once(state: &std::sync::atomic::AtomicU8) -> bool {
 /// Copies that came back small first and wait for room to grow, with where
 /// their texture starts.
 #[cfg(windows)]
-static GROW_PARKED: std::sync::Mutex<Vec<(u64, std::sync::Arc<HostTexture>)>> =
+static GROW_PARKED: std::sync::Mutex<Vec<(u64, std::sync::Weak<HostTexture>)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Whether texture `r` can come back with only its first page's levels: a
@@ -2614,6 +2609,17 @@ pub(crate) fn small_filled(copy: &HostTexture, start: u64) {
     }
 }
 
+/// Parks `copy`, of the texture that starts at `start`, until the card has
+/// room ([`grow_parked`]). The queue does not hold it: a copy nothing else
+/// holds can still be let go for that room.
+#[cfg(windows)]
+fn park(start: u64, copy: &std::sync::Arc<HostTexture>) {
+    GROW_PARKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((start, std::sync::Arc::downgrade(copy)));
+}
+
 /// The card has room: the copies parked for lack of it may grow
 /// ([`want_level_shown`]).
 #[cfg(windows)]
@@ -2623,16 +2629,22 @@ pub(crate) fn grow_parked() {
     if parked.is_empty() {
         return;
     }
+    // (A copy let go since is gone: its texture comes back anew.)
     let starts = parked
         .into_iter()
-        .map(|(start, copy)| {
-            let _ = copy
-                .small_first
-                .compare_exchange(SMALL_PARKED, SMALL_FILLED, Relaxed, Relaxed);
-            start
+        .filter_map(|(start, copy)| {
+            let _ = copy.upgrade()?.small_first.compare_exchange(
+                SMALL_PARKED,
+                SMALL_FILLED,
+                Relaxed,
+                Relaxed,
+            );
+            Some(start)
         })
-        .collect();
-    crate::descriptor::host::moved(starts);
+        .collect::<Vec<_>>();
+    if !starts.is_empty() {
+        crate::descriptor::host::moved(starts);
+    }
 }
 
 #[cfg(windows)]
@@ -6083,6 +6095,41 @@ float4 lit() : SV_Target { return 1.0; }
         want_level(texture, 0);
         assert_eq!(host_copy(texture).unwrap().base, 0);
         assert!(!was_let_go(texture));
+    }
+
+    /// Slice 2b: a texture let go whose first view after it starts at its
+    /// first page's levels comes back marked small first all the same: its
+    /// growth waits for the upload, the pass and room like the others'.
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_back_at_its_first_page_level_is_small_first() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if crate::host::host().is_none() {
+            return;
+        }
+        let (lease, _) = let_go_to_come_back_small();
+        let texture = lease.this();
+        let small = small_level(&resource(texture).desc);
+        resource(texture).host.wanted.store(small, Relaxed);
+        let copy = host_copy(texture).unwrap();
+        assert_eq!(copy.base, small);
+        assert_eq!(copy.small_first.load(Relaxed), SMALL_MADE);
+    }
+
+    /// Slice 2b: a copy parked for room does not keep itself: once nothing
+    /// else holds it, it can be let go for that room.
+    #[cfg(windows)]
+    #[test]
+    fn a_parked_copy_is_not_held_by_the_queue() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let (lease, _) = let_go_to_come_back_small();
+        let copy = host_copy(lease.this()).unwrap();
+        let before = std::sync::Arc::strong_count(&copy);
+        park(resource(lease.this()).data() as u64, &copy);
+        assert_eq!(std::sync::Arc::strong_count(&copy), before);
+        grow_parked();
     }
 
     /// Slice 2b: a texture a bake reads comes back whole: what a bake reads
