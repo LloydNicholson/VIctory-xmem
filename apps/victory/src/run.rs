@@ -297,18 +297,21 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::detail::apply_asked(image.base(), size) };
     }
-    // The allocator's resize, checked for two threads in it for one owner at
-    // once (VICTORY_LIST_WATCH=1, issue #57; off without it).
+    // The allocator's resize: one thread at a time per owner (issue #57; off
+    // with VICTORY_RESIZE_SERIAL=0), and checked for two threads in it for one
+    // owner at once with VICTORY_LIST_WATCH=1.
     #[cfg(windows)]
     if execute {
         use victory_loader::call_hook::{RESIZE, apply};
-        if let Some(hook) = victory_hle::list_watch::resize_hook(image.base() + RESIZE.target) {
+        if let Some(hook) =
+            victory_hle::list_watch::resize_hook(image.base(), image.base() + RESIZE.target)
+        {
             let size = image.info().size_of_image as usize;
             // SAFETY: the image stays mapped, nothing of it has run yet, and
             // the hook is a function of ours with the resize's arguments.
             let done = unsafe { apply(image.base(), size, &RESIZE, hook) };
             println!(
-                "list watch: {} at title+{:#x}: {done:?}",
+                "resize hook: {} at title+{:#x}: {done:?}",
                 RESIZE.what,
                 RESIZE.window + RESIZE.call
             );

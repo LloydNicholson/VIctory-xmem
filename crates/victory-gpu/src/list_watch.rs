@@ -337,15 +337,148 @@ fn callers() -> String {
 /// another thread's slot with the same record, seen on the way in or out,
 /// is told. The call at `+0x82cd41` comes here through
 /// `victory_loader::call_hook::RESIZE`.
-pub fn resize_hook(real: usize) -> Option<usize> {
-    if !wanted() {
+///
+/// Seen so (run of 2026-12-02 19:42): two pairs of threads in it for owners
+/// 326 and 328 at once, and within 30 ms the table's links broken at exactly
+/// nodes 326 and 328, a loop, the hang. So unless `VICTORY_RESIZE_SERIAL=0`
+/// the hook also makes a thread wait while another is in the resize for the
+/// same owner ([`one_at_a_time`]): two resizes one after the other, as the
+/// title's code takes for granted, and owners of their own still in parallel.
+/// `base` is the main image's.
+pub fn resize_hook(base: usize, real: usize) -> Option<usize> {
+    if !wanted() && !serial() {
         return None;
     }
     REAL_RESIZE.store(real, Ordering::Relaxed);
+    RESIZE_BASE.store(base, Ordering::Relaxed);
     Some(resize as *const () as usize)
 }
 
+/// Whether resizes for one owner wait for each other (`VICTORY_RESIZE_SERIAL`,
+/// on unless `0`).
+fn serial() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIZE_SERIAL").is_none_or(|v| v != "0"))
+}
+
+/// Offset in the main image of the allocator's lock (taken at `+0x4b40`):
+/// its first 8 bytes hold the owning thread's id in the high half, `-1`
+/// when free.
+const ALLOCATOR_LOCK: usize = 0x76b8e70;
+/// The longest a resize waits for another of the same owner before it goes
+/// on anyway (and says so): a wait that long would be a stall of its own.
+const LONGEST_WAIT: Duration = Duration::from_secs(2);
+
 static REAL_RESIZE: AtomicUsize = AtomicUsize::new(0);
+static RESIZE_BASE: AtomicUsize = AtomicUsize::new(0);
+static RESIZE_WAITS: AtomicU64 = AtomicU64::new(0);
+static RESIZE_WAITED_US: AtomicU64 = AtomicU64::new(0);
+static RESIZE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static RESIZE_HELD_LOCK: AtomicU64 = AtomicU64::new(0);
+
+/// Owners some thread is resizing: (which record, the record, the thread).
+static OWNERS: Mutex<Vec<(u8, u32, u32)>> = Mutex::new(Vec::new());
+static OWNER_LEFT: std::sync::Condvar = std::sync::Condvar::new();
+
+/// What [`one_at_a_time`] took, to give back after the resize.
+struct Turn {
+    keys: [Option<(u8, u32)>; 2],
+    thread: u32,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+        for key in self.keys.iter().flatten() {
+            if let Some(i) = owners
+                .iter()
+                .position(|&(k, r, t)| (k, r) == *key && t == self.thread)
+            {
+                owners.swap_remove(i);
+            }
+        }
+        drop(owners);
+        OWNER_LEFT.notify_all();
+    }
+}
+
+/// Waits while another thread is in the resize for either of `keys`, then
+/// marks them as this thread's until the [`Turn`] is dropped. Does not wait
+/// when this thread holds the allocator's lock (whoever is inside would need
+/// it: a deadlock), nor longer than [`LONGEST_WAIT`].
+fn one_at_a_time(
+    keys: [Option<(u8, u32)>; 2],
+    thread: u32,
+    lock_owner: Option<u32>,
+) -> Option<Turn> {
+    if keys.iter().all(Option::is_none) {
+        return None;
+    }
+    if lock_owner == Some(thread) {
+        let seen = RESIZE_HELD_LOCK.fetch_add(1, Ordering::Relaxed) + 1;
+        if seen <= 5 || seen.is_power_of_two() {
+            tracing::warn!(
+                thread,
+                seen,
+                "resize: called holding the allocator's lock; not waited for others"
+            );
+        }
+        return None;
+    }
+    let busy = |owners: &Vec<(u8, u32, u32)>| {
+        owners
+            .iter()
+            .any(|&(k, r, t)| t != thread && keys.contains(&Some((k, r))))
+    };
+    let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+    if busy(&owners) {
+        let start = Instant::now();
+        while busy(&owners) {
+            let left = LONGEST_WAIT.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                let seen = RESIZE_TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::warn!(
+                    thread,
+                    ?keys,
+                    seen,
+                    "resize: another thread kept the same owner for 2 s; going on without waiting"
+                );
+                return None;
+            }
+            owners = OWNER_LEFT
+                .wait_timeout(owners, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        let waited = start.elapsed();
+        let seen = RESIZE_WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+        RESIZE_WAITED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+        if seen <= 10 || seen.is_power_of_two() {
+            tracing::info!(
+                thread,
+                ?keys,
+                waited_us = waited.as_micros() as u64,
+                seen,
+                "resize: waited for another thread's resize of the same owner (the #57 race, kept out)"
+            );
+        }
+    }
+    owners.extend(keys.iter().flatten().map(|&(k, r)| (k, r, thread)));
+    Some(Turn { keys, thread })
+}
+
+/// The thread holding the allocator's lock, if any.
+fn allocator_lock_owner() -> Option<u32> {
+    let base = RESIZE_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: an aligned qword in the main image's data, which stays mapped;
+    // the title reads and writes it with plain and locked 64-bit accesses.
+    let word = unsafe { ((base + ALLOCATOR_LOCK) as *const u64).read_volatile() };
+    let owner = (word >> 32) as u32;
+    (owner != u32::MAX).then_some(owner)
+}
 static RESIZES: AtomicU64 = AtomicU64::new(0);
 static OVERLAPS: AtomicU64 = AtomicU64::new(0);
 static NO_SLOT: AtomicU64 = AtomicU64::new(0);
@@ -368,19 +501,37 @@ unsafe extern "system-unwind" fn resize(object: usize, size: usize, owner: usize
             ((owner + 4) as *const u32).read_volatile(),
         )
     };
+    let key = |which: u8, record: u32| (record != u32::MAX).then_some((which, record));
+    let turn = serial()
+        .then(|| {
+            one_at_a_time(
+                [key(0, by_object), key(1, by_owner)],
+                thread,
+                allocator_lock_owner(),
+            )
+        })
+        .flatten();
     let call = Call {
         thread,
         object,
         owner,
     };
-    let mine = [
-        inside(&INSIDE_OBJECT, by_object, "object+0x54", &call),
-        inside(&INSIDE_OWNER, by_owner, "owner+4", &call),
-    ];
+    let watched = wanted();
+    let mine = if watched {
+        [
+            inside(&INSIDE_OBJECT, by_object, "object+0x54", &call),
+            inside(&INSIDE_OWNER, by_owner, "owner+4", &call),
+        ]
+    } else {
+        [None, None]
+    };
     // SAFETY: the title's own call, as it made it.
     let out = unsafe { real(object, size, owner) };
-    leave(&INSIDE_OBJECT, mine[0], by_object, "object+0x54", &call);
-    leave(&INSIDE_OWNER, mine[1], by_owner, "owner+4", &call);
+    if watched {
+        leave(&INSIDE_OBJECT, mine[0], by_object, "object+0x54", &call);
+        leave(&INSIDE_OWNER, mine[1], by_owner, "owner+4", &call);
+    }
+    drop(turn);
     out
 }
 
@@ -717,6 +868,10 @@ fn run(base: usize) {
                 resizes = RESIZES.load(Ordering::Relaxed),
                 resize_overlaps = OVERLAPS.load(Ordering::Relaxed),
                 resize_no_slot = NO_SLOT.load(Ordering::Relaxed),
+                resize_waits = RESIZE_WAITS.load(Ordering::Relaxed),
+                resize_waited_ms = RESIZE_WAITED_US.load(Ordering::Relaxed) / 1000,
+                resize_timeouts = RESIZE_TIMEOUTS.load(Ordering::Relaxed),
+                resize_held_lock = RESIZE_HELD_LOCK.load(Ordering::Relaxed),
                 "list watch: still watching"
             );
         }
@@ -928,6 +1083,43 @@ mod tests {
         assert!(slots.iter().all(|s| s.load(Ordering::Relaxed) == 0));
         // No record: no slot.
         assert_eq!(inside(&slots, u32::MAX, "t", &on(100)), None);
+    }
+
+    #[test]
+    fn a_resize_waits_for_another_of_the_same_owner_only() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        // Records far from anything another test could use.
+        let a = [Some((0, 900_001)), Some((1, 900_002))];
+        let b = [Some((0, 900_003)), None];
+        let first = one_at_a_time(a, 1, None).expect("a turn");
+        // Another owner on another thread: no wait.
+        let other = one_at_a_time(b, 2, None).expect("a turn");
+        drop(other);
+        // The same owner (by either record) on another thread waits until the
+        // first is done.
+        let done = Arc::new(AtomicBool::new(false));
+        let seen_done = done.clone();
+        let waiter = std::thread::spawn(move || {
+            let turn = one_at_a_time([None, Some((1, 900_002))], 3, None).expect("a turn");
+            let after = seen_done.load(Ordering::SeqCst);
+            drop(turn);
+            after
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        done.store(true, Ordering::SeqCst);
+        drop(first);
+        assert!(
+            waiter.join().unwrap(),
+            "the second went in before the first left"
+        );
+        // Holding the allocator's lock: no wait, no turn.
+        let held = one_at_a_time(a, 4, None).expect("a turn");
+        assert!(one_at_a_time(a, 5, Some(5)).is_none());
+        drop(held);
+        // No record at all: nothing to do.
+        assert!(one_at_a_time([None, None], 6, None).is_none());
+        assert!(OWNERS.lock().unwrap().iter().all(|o| o.1 < 900_000));
     }
 
     #[test]
