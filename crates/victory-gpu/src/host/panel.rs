@@ -349,6 +349,62 @@ fn pct_col(pct: f64, warn: f64, crit: f64) -> COLORREF {
     }
 }
 
+/// VRAM in use as a percentage of the budget.
+fn vram_col(pct: f64) -> COLORREF {
+    pct_col(pct, 82.0, 91.0)
+}
+
+fn hitch_col(hitches: usize) -> COLORREF {
+    if hitches == 0 { COL_GREEN } else { COL_RED }
+}
+
+/// System memory pressure from the load percentage and the bytes still
+/// available.
+fn pressure(load_pct: u32, avail: u64) -> (&'static str, COLORREF) {
+    if load_pct >= 92 || gb(avail) < 2.0 {
+        ("Critical", COL_RED)
+    } else if load_pct >= 82 || gb(avail) < 4.5 {
+        ("Elevated", COL_AMBER)
+    } else {
+        ("Normal", COL_GREEN)
+    }
+}
+
+fn gb(b: u64) -> f64 {
+    b as f64 / (1u64 << 30) as f64
+}
+
+/// The compact panel's stat strip as runs of text and colour: labels and
+/// separators dim, each value in the colour the full panel gives it. GPU time
+/// (plain in the full panel) takes the frame-time colours, and the working
+/// set the system memory pressure colour (the strip's only RAM figure).
+fn compact_strip(s: &Snapshot) -> Vec<(String, COLORREF)> {
+    let gpu_busy = s.gpu_busy();
+    let vram_pct = s.vram_pct();
+    vec![
+        ("1% ".to_owned(), COL_DIM),
+        (format!("{:.1}", s.low_1pct_fps), fps_col(s.low_1pct_fps)),
+        (" | S ".to_owned(), COL_DIM),
+        (format!("{:.0}", s.c[0] / 1e3), ms_col(s.c[0] / 1e3)),
+        (" G ".to_owned(), COL_DIM),
+        (format!("{gpu_busy:.0}ms"), ms_col(gpu_busy)),
+        (" | V ".to_owned(), COL_DIM),
+        (
+            format!(
+                "{:.1}/{:.1}G {vram_pct:.0}%",
+                gb(s.vram_used),
+                gb(s.vram_budget)
+            ),
+            vram_col(vram_pct),
+        ),
+        (" | R ".to_owned(), COL_DIM),
+        (
+            format!("{:.1}G", gb(s.working_bytes)),
+            pressure(s.mem_load_pct, s.sys_avail).1,
+        ),
+    ]
+}
+
 #[derive(Default)]
 struct CpuClock {
     last_wall: Option<Instant>,
@@ -668,6 +724,22 @@ struct Snapshot {
     bars_ms: Vec<f32>,
 }
 
+impl Snapshot {
+    fn vram_pct(&self) -> f64 {
+        if self.vram_budget > 0 {
+            self.vram_used as f64 * 100.0 / self.vram_budget as f64
+        } else {
+            0.0
+        }
+    }
+
+    /// GPU busy time per frame: the frame time less the GPU's idle time.
+    fn gpu_busy(&self) -> f64 {
+        let idle = (self.c[1] / 1e3).min(self.ms);
+        (self.ms - idle).max(0.0)
+    }
+}
+
 struct GdiSurface {
     w: u32,
     h: u32,
@@ -864,36 +936,58 @@ impl GdiSurface {
     /// spacing (up to a third of a character each), and cut with "..." only
     /// past that.
     fn text(&self, font: HFONT, x: i32, y: i32, max_w: i32, s: &str, col: COLORREF) -> i32 {
-        let mut wide: Vec<u16> = s.encode_utf16().collect();
-        if wide.is_empty() {
+        self.runs(font, x, y, max_w, &[(s, col)])
+    }
+
+    /// `text` for a line of differently coloured runs, laid out as one
+    /// string: tightened and cut as a whole.
+    fn runs(&self, font: HFONT, x: i32, y: i32, max_w: i32, runs: &[(&str, COLORREF)]) -> i32 {
+        let mut runs: Vec<(Vec<u16>, i32, COLORREF)> = runs
+            .iter()
+            .filter(|(s, _)| !s.is_empty())
+            .map(|&(s, col)| {
+                let wide: Vec<u16> = s.encode_utf16().collect();
+                let need = text_width(self.dc, font, &wide);
+                (wide, need, col)
+            })
+            .collect();
+        let n: i32 = runs.iter().map(|(wide, ..)| wide.len() as i32).sum();
+        if n == 0 {
             return 0;
         }
         let left = self.px(x);
         let avail = self.px(x + max_w) - left;
-        let need = text_width(self.dc, font, &wide);
-        let n = wide.len() as i32;
+        let need: i32 = runs.iter().map(|&(_, need, _)| need).sum();
         let squeeze = if need > avail {
             ((need - avail + n - 1) / n).min((self.ten_chars / 30).max(1))
         } else {
             0
         };
+        let right = left + avail;
+        let mut pen = left;
         // SAFETY: valid memory DC and font owned by `self`.
         unsafe {
             let _ = SelectObject(self.dc, font.into());
-            let _ = SetTextColor(self.dc, col);
             SetTextCharacterExtra(self.dc, -squeeze);
-            let mut r = RECT {
-                left,
-                top: self.px(y),
-                right: left + avail,
-                bottom: self.px(y + 20),
-            };
-            DrawTextW(
-                self.dc,
-                &mut wide,
-                &mut r,
-                DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-            );
+            for (wide, need, col) in &mut runs {
+                if pen >= right {
+                    break;
+                }
+                let _ = SetTextColor(self.dc, *col);
+                let mut r = RECT {
+                    left: pen,
+                    top: self.px(y),
+                    right,
+                    bottom: self.px(y + 20),
+                };
+                DrawTextW(
+                    self.dc,
+                    wide,
+                    &mut r,
+                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                pen += *need - squeeze * wide.len() as i32;
+            }
             SetTextCharacterExtra(self.dc, 0);
         }
         let drawn = (need - squeeze * n).min(avail);
@@ -949,7 +1043,6 @@ impl GdiSurface {
     }
 
     fn paint(&self, s: &Snapshot, mode: u8) {
-        let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
         let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
         let compact = mode == MODE_COMPACT;
         self.fill_px(
@@ -994,18 +1087,9 @@ impl GdiSurface {
             COL_CYAN,
         );
 
-        let vram_pct = if s.vram_budget > 0 {
-            s.vram_used as f64 * 100.0 / s.vram_budget as f64
-        } else {
-            0.0
-        };
-        let gpu_idle = (s.c[1] / 1e3).min(s.ms);
-        let gpu_busy = (s.ms - gpu_idle).max(0.0);
-        let hitch_col = if s.hitches_10s == 0 {
-            COL_GREEN
-        } else {
-            COL_RED
-        };
+        let vram_pct = s.vram_pct();
+        let gpu_busy = s.gpu_busy();
+        let hitch_col = hitch_col(s.hitches_10s);
 
         if compact {
             let gw = self.graph(s, 9, 21, 100, 14);
@@ -1018,17 +1102,10 @@ impl GdiSurface {
                 &format!("{} hitch", s.hitches_10s),
                 hitch_col,
             );
-            let strip = format!(
-                "1% {:.1} | S {:.0} G {:.0}ms | V {:.1}/{:.1}G {:.0}% | R {:.1}G",
-                s.low_1pct_fps,
-                s.c[0] / 1e3,
-                gpu_busy,
-                gb(s.vram_used),
-                gb(s.vram_budget),
-                vram_pct,
-                gb(s.working_bytes)
-            );
-            self.text(self.font_reg, 9, 38, self.wide - 18, &strip, COL_TEXT);
+            let strip = compact_strip(s);
+            let strip: Vec<(&str, COLORREF)> =
+                strip.iter().map(|(t, col)| (t.as_str(), *col)).collect();
+            self.runs(self.font_reg, 9, 38, self.wide - 18, &strip);
             let hw = format!("{} · {}", short_cpu(s.cpu), short_gpu(&s.adapter));
             self.text(self.font_reg, 9, 51, self.wide - 18, &hw, COL_DIM);
             return;
@@ -1237,7 +1314,7 @@ impl GdiSurface {
                 gb(s.vram_budget),
                 vram_pct
             ),
-            pct_col(vram_pct, 82.0, 91.0),
+            vram_col(vram_pct),
         );
         self.kv(
             c2,
@@ -1335,13 +1412,7 @@ impl GdiSurface {
         } else {
             0.0
         };
-        let (pressure, pcol) = if s.mem_load_pct >= 92 || gb(s.sys_avail) < 2.0 {
-            ("Critical", COL_RED)
-        } else if s.mem_load_pct >= 82 || gb(s.sys_avail) < 4.5 {
-            ("Elevated", COL_AMBER)
-        } else {
-            ("Normal", COL_GREEN)
-        };
+        let (pressure, pcol) = pressure(s.mem_load_pct, s.sys_avail);
         self.kv(
             c3,
             r(9),
@@ -1997,6 +2068,82 @@ mod tests {
             mem_load_pct: if stress { 97 } else { 68 },
             bars_ms: bars,
         }
+    }
+
+    #[test]
+    fn colour_thresholds() {
+        assert_eq!(fps_col(29.0), COL_GREEN);
+        assert_eq!(fps_col(28.9), COL_AMBER);
+        assert_eq!(fps_col(20.0), COL_AMBER);
+        assert_eq!(fps_col(19.9), COL_RED);
+        assert_eq!(ms_col(34.5), COL_GREEN);
+        assert_eq!(ms_col(34.6), COL_AMBER);
+        assert_eq!(ms_col(52.0), COL_AMBER);
+        assert_eq!(ms_col(52.1), COL_RED);
+        assert_eq!(vram_col(81.9), COL_GREEN);
+        assert_eq!(vram_col(82.0), COL_AMBER);
+        assert_eq!(vram_col(91.0), COL_RED);
+        assert_eq!(hitch_col(0), COL_GREEN);
+        assert_eq!(hitch_col(1), COL_RED);
+        let g = |v: f64| (v * (1u64 << 30) as f64) as u64;
+        assert_eq!(pressure(60, g(8.0)), ("Normal", COL_GREEN));
+        assert_eq!(pressure(82, g(8.0)), ("Elevated", COL_AMBER));
+        assert_eq!(pressure(60, g(4.0)), ("Elevated", COL_AMBER));
+        assert_eq!(pressure(92, g(8.0)), ("Critical", COL_RED));
+        assert_eq!(pressure(60, g(1.5)), ("Critical", COL_RED));
+    }
+
+    /// The strip reads as before, its labels are dim, and each value takes
+    /// the full panel's colour for it.
+    #[test]
+    fn compact_strip_colours() {
+        for stress in [false, true] {
+            let s = sample(stress);
+            let strip = compact_strip(&s);
+            let line: String = strip.iter().map(|(t, _)| t.as_str()).collect();
+            assert_eq!(
+                line,
+                format!(
+                    "1% {:.1} | S {:.0} G {:.0}ms | V {:.1}/{:.1}G {:.0}% | R {:.1}G",
+                    s.low_1pct_fps,
+                    s.c[0] / 1e3,
+                    s.gpu_busy(),
+                    gb(s.vram_used),
+                    gb(s.vram_budget),
+                    s.vram_pct(),
+                    gb(s.working_bytes)
+                )
+            );
+            let labels: Vec<COLORREF> = strip.iter().step_by(2).map(|r| r.1).collect();
+            assert!(labels.iter().all(|&c| c == COL_DIM));
+            let values: Vec<COLORREF> = strip.iter().skip(1).step_by(2).map(|r| r.1).collect();
+            assert_eq!(
+                values,
+                [
+                    fps_col(s.low_1pct_fps),
+                    ms_col(s.c[0] / 1e3),
+                    ms_col(s.gpu_busy()),
+                    vram_col(s.vram_pct()),
+                    pressure(s.mem_load_pct, s.sys_avail).1,
+                ]
+            );
+        }
+        // The calm sample: 1% low 8.3 FPS, Submit 28 ms, GPU 108 ms, VRAM
+        // 80 %, 9.7 GB free at 68 % load.
+        let calm: Vec<COLORREF> = compact_strip(&sample(false))
+            .into_iter()
+            .skip(1)
+            .step_by(2)
+            .map(|r| r.1)
+            .collect();
+        assert_eq!(calm, [COL_RED, COL_GREEN, COL_RED, COL_GREEN, COL_GREEN]);
+        let busy: Vec<COLORREF> = compact_strip(&sample(true))
+            .into_iter()
+            .skip(1)
+            .step_by(2)
+            .map(|r| r.1)
+            .collect();
+        assert_eq!(busy, [COL_RED; 5]);
     }
 
     fn write_bmp(path: &std::path::Path, surf: &GdiSurface) {
