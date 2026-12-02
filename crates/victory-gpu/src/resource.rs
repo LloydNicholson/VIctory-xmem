@@ -1243,6 +1243,9 @@ struct Hosted {
     /// When its host copy was last let go (`crate::host::now_ms`, at least
     /// 1; 0: never), for [`crate::vram::REMADE_SOON`].
     let_go_ms: std::sync::atomic::AtomicU64,
+    /// While its host copy is let go: the bytes a copy of only its first
+    /// page's levels would take on the card ([`small_bytes`]); 0 otherwise.
+    away_small: std::sync::atomic::AtomicU64,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
@@ -1353,6 +1356,14 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
         base -= 1;
     }
     base
+}
+
+/// The level a copy of only the smallest levels of a texture of description
+/// `desc` begins at: those that lie in its first page (the levels read
+/// together, [`read_from`]). 0: it can have none.
+#[cfg(windows)]
+pub(crate) fn small_level(desc: &ResourceDesc) -> u32 {
+    base_level(desc, u32::MAX)
 }
 
 /// The bytes of title memory a placed texture with the resource description
@@ -1752,6 +1763,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             }
             KINDS[4].fetch_add(1, Relaxed);
             KINDS[5].fetch_add(host.bytes, Relaxed);
+            small_back(r);
             // (Once: a copy that grows after it is no coming back.)
             if crate::vram::remade_soon(r.host.let_go_ms.swap(0, Relaxed), crate::host::now_ms()) {
                 crate::vram::REMADE_SOON[0].fetch_add(1, Relaxed);
@@ -2435,6 +2447,82 @@ fn sole_idle(r: &Resource, made: &Option<Made>, idle_ms: u64) -> bool {
     })
 }
 
+/// The bytes a copy of only the levels of `r`'s first page
+/// ([`small_level`]) would take on the card, made like its copy `host`;
+/// 0: it can have none (not placed: only those grow back,
+/// [`want_level`]).
+#[cfg(windows)]
+fn small_bytes(r: &Resource, host: &HostTexture) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !r.host.placed.load(Relaxed) {
+        return 0;
+    }
+    let level = small_level(&r.desc);
+    if level == 0 {
+        return 0;
+    }
+    let skip = level.saturating_sub(host.base);
+    let Some(device) = crate::host::host().map(|h| &h.device) else {
+        return 0;
+    };
+    // SAFETY: a plain query on a live resource.
+    let mut d = unsafe { host.texture.GetDesc() };
+    if skip == 0 || u32::from(d.MipLevels) <= skip {
+        return host.bytes;
+    }
+    d.Width = (d.Width >> skip).max(1);
+    d.Height = (d.Height >> skip).max(1);
+    d.MipLevels -= skip as u16;
+    // Remembered by description: thousands are let go at a time, under
+    // the lock of the table of textures.
+    type Sizes = std::collections::HashMap<[u64; 4], u64>;
+    static SIZES: std::sync::LazyLock<std::sync::Mutex<Sizes>> =
+        std::sync::LazyLock::new(Default::default);
+    let key = [
+        d.Width,
+        u64::from(d.Height) | u64::from(d.MipLevels) << 32,
+        u64::from(d.Format.0 as u32) | u64::from(d.Flags.0 as u32) << 32,
+        d.Alignment,
+    ];
+    if let Some(&bytes) = SIZES.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return bytes;
+    }
+    let bytes = crate::pool::allocation_info(device, d).SizeInBytes;
+    SIZES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, bytes);
+    bytes
+}
+
+/// Texture `r`'s host copy is let go: a copy of its first page's levels
+/// would take `small` bytes while it is away (0: it can have none).
+#[cfg(windows)]
+fn small_away(r: &Resource, small: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    small_back(r);
+    let [could, could_not] = &crate::vram::SMALL_LET_GO;
+    if small == 0 {
+        could_not.fetch_add(1, Relaxed);
+        return;
+    }
+    could.fetch_add(1, Relaxed);
+    r.host.away_small.store(small, Relaxed);
+    crate::vram::SMALL_AWAY[0].fetch_add(1, Relaxed);
+    crate::vram::SMALL_AWAY[1].fetch_add(small, Relaxed);
+}
+
+/// Texture `r` has a host copy again, or is freed: no small copy away.
+#[cfg(windows)]
+fn small_back(r: &Resource) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let before = r.host.away_small.swap(0, Relaxed);
+    if before != 0 {
+        crate::vram::SMALL_AWAY[0].fetch_sub(1, Relaxed);
+        crate::vram::SMALL_AWAY[1].fetch_sub(before, Relaxed);
+    }
+}
+
 #[cfg(windows)]
 fn take_idle(
     at: usize,
@@ -2491,6 +2579,7 @@ fn take_idle(
     };
     KINDS[2].fetch_add(1, Relaxed);
     KINDS[3].fetch_add(host.bytes, Relaxed);
+    small_away(r, small_bytes(r, &host));
     if host.piece.is_some() {
         crate::pool::leaving(&host.texture);
     } else if !host.leaving_alone.swap(true, Relaxed) {
@@ -3382,6 +3471,7 @@ fn hand_out_resource(
             protect_to: Default::default(),
             gone: std::sync::atomic::AtomicBool::new(false),
             let_go_ms: Default::default(),
+            away_small: Default::default(),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
@@ -3414,6 +3504,7 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        small_back(self);
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
@@ -5782,6 +5873,23 @@ float4 lit() : SV_Target { return 1.0; }
     /// A placed texture viewed from a later level has a host copy of that
     /// and the smaller levels; a view from an earlier one gets another.
     #[cfg(windows)]
+    /// Slice 2b: the copy a texture let go could keep holds the levels of
+    /// its first page.
+    #[test]
+    fn a_small_copy_holds_the_first_page_levels() {
+        // 256x256 BC7, nine levels, as below.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        // SAFETY: 56 bytes in the description's layout.
+        let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        let small = small_level(&d);
+        assert!((1..9).contains(&small), "{small}");
+        assert!(placed_bytes_from(&desc, small).unwrap() <= 65536);
+        // Six faces: none.
+        let mut cube = d;
+        cube.depth_or_array_size = 6;
+        assert_eq!(small_level(&cube), 0);
+    }
+
     #[test]
     fn a_placed_texture_is_kept_from_the_level_viewed() {
         use windows_sys::Win32::System::Memory::{
