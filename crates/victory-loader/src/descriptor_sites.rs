@@ -343,7 +343,7 @@ fn copy_128_stub(at: usize, to: usize, marks: usize, len: usize) -> Option<Vec<u
 ///
 /// # Safety
 /// `at..at + len` is the title's code, which nothing runs yet.
-unsafe fn write_code(at: usize, bytes: &[u8], len: usize) -> bool {
+pub(crate) unsafe fn write_code(at: usize, bytes: &[u8], len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -363,7 +363,7 @@ unsafe fn write_code(at: usize, bytes: &[u8], len: usize) -> bool {
 
 /// Room for code near `at`, `room` the place found before and what is used of
 /// it: `body` is put there; where.
-fn place_for(at: usize, body: &[u8], room: &mut Option<(usize, usize)>) -> Option<usize> {
+pub(crate) fn place_for(at: usize, body: &[u8], room: &mut Option<(usize, usize)>) -> Option<usize> {
     if room.is_none() {
         *room = crate::console_insn::near(at).map(|place| (place, 0));
     }

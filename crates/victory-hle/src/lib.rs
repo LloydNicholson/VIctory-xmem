@@ -34,6 +34,9 @@ pub use victory_gpu::pipeline::known as known_pipelines;
 /// Renderer port #2's switch and marks, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;
+/// The table watch (VICTORY_LIST_WATCH=1, issue #57), for the launcher.
+#[cfg(windows)]
+pub use victory_gpu::list_watch;
 #[cfg(windows)]
 pub use victory_gpu::um::require as require_unified_memory;
 

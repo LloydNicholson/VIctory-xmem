@@ -321,6 +321,148 @@ fn callers() -> String {
         .join(" ")
 }
 
+/// The allocator's resize of an owner's ranges (`+0xbc0380` of the main
+/// image), checked while the watch is asked for: whether two threads are
+/// ever inside it for one owner at once (issue #57). The resize frees the
+/// owner's range and takes a new one, each under the allocator's lock but not
+/// both under one, and the taking links the owner's own node in without
+/// looking whether it is linked already; its caller, the job at `+0x82c960`,
+/// has let go of the object's own lock (`+0x160`) by then. Two threads in it
+/// for one owner would both free (the second finding nothing) and both take:
+/// the owner's node linked in twice, what the table shows when it breaks.
+///
+/// An owner is named twice: the record at `object + 0x54` (whose node the
+/// second taking, `+0xbc0670`, links) and the one at `owner + 4` (the first,
+/// `+0xbc0530`), `-1` for none. Each thread inside holds a slot per record;
+/// another thread's slot with the same record, seen on the way in or out,
+/// is told. The call at `+0x82cd41` comes here through
+/// `victory_loader::call_hook::RESIZE`.
+pub fn resize_hook(real: usize) -> Option<usize> {
+    if !wanted() {
+        return None;
+    }
+    REAL_RESIZE.store(real, Ordering::Relaxed);
+    Some(resize as *const () as usize)
+}
+
+static REAL_RESIZE: AtomicUsize = AtomicUsize::new(0);
+static RESIZES: AtomicU64 = AtomicU64::new(0);
+static OVERLAPS: AtomicU64 = AtomicU64::new(0);
+static NO_SLOT: AtomicU64 = AtomicU64::new(0);
+/// Threads inside the resize: `record << 32 | thread`, 0 free.
+const SLOTS: usize = 64;
+static INSIDE_OBJECT: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+static INSIDE_OWNER: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+
+unsafe extern "system-unwind" fn resize(object: usize, size: usize, owner: usize) -> usize {
+    let real: unsafe extern "system-unwind" fn(usize, usize, usize) -> usize =
+        // SAFETY: the title's function, stored before the title ran.
+        unsafe { std::mem::transmute(REAL_RESIZE.load(Ordering::Relaxed)) };
+    RESIZES.fetch_add(1, Ordering::Relaxed);
+    let thread = current_thread();
+    // SAFETY: the title's object and owner, which the resize reads at these
+    // offsets itself (`+0xbc03b5`, `+0xbc0388`).
+    let (by_object, by_owner) = unsafe {
+        (
+            ((object + 0x54) as *const u32).read_volatile(),
+            ((owner + 4) as *const u32).read_volatile(),
+        )
+    };
+    let call = Call {
+        thread,
+        object,
+        owner,
+    };
+    let mine = [
+        inside(&INSIDE_OBJECT, by_object, "object+0x54", &call),
+        inside(&INSIDE_OWNER, by_owner, "owner+4", &call),
+    ];
+    // SAFETY: the title's own call, as it made it.
+    let out = unsafe { real(object, size, owner) };
+    leave(&INSIDE_OBJECT, mine[0], by_object, "object+0x54", &call);
+    leave(&INSIDE_OWNER, mine[1], by_owner, "owner+4", &call);
+    out
+}
+
+/// A thread's call of the resize.
+struct Call {
+    thread: u32,
+    object: usize,
+    owner: usize,
+}
+
+/// Another thread's slot in `slots` holding `record`: its thread.
+fn other(slots: &[AtomicU64; SLOTS], record: u32, thread: u32, skip: Option<usize>) -> Option<u32> {
+    slots.iter().enumerate().find_map(|(i, s)| {
+        let v = s.load(Ordering::Acquire);
+        (Some(i) != skip && v != 0 && (v >> 32) as u32 == record && v as u32 != thread)
+            .then_some(v as u32)
+    })
+}
+
+/// Takes a slot of `slots` for `record` on `thread` (told if another thread
+/// holds one for it): which, `None` for no record or no free slot.
+fn inside(
+    slots: &[AtomicU64; SLOTS],
+    record: u32,
+    which: &'static str,
+    call: &Call,
+) -> Option<usize> {
+    if record == u32::MAX {
+        return None;
+    }
+    if let Some(them) = other(slots, record, call.thread, None) {
+        overlap(which, record, them, call, "in");
+    }
+    let key = u64::from(record) << 32 | u64::from(call.thread);
+    let slot = slots.iter().position(|s| {
+        s.compare_exchange(0, key, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    });
+    if slot.is_none() {
+        NO_SLOT.fetch_add(1, Ordering::Relaxed);
+    }
+    slot
+}
+
+/// Gives back `slot` of `slots`, told first if another thread holds one for
+/// the same record.
+fn leave(
+    slots: &[AtomicU64; SLOTS],
+    slot: Option<usize>,
+    record: u32,
+    which: &'static str,
+    call: &Call,
+) {
+    let Some(slot) = slot else {
+        return;
+    };
+    if let Some(them) = other(slots, record, call.thread, Some(slot)) {
+        overlap(which, record, them, call, "out");
+    }
+    slots[slot].store(0, Ordering::Release);
+}
+
+#[cold]
+fn overlap(which: &'static str, record: u32, them: u32, call: &Call, way: &'static str) {
+    let seen = OVERLAPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen <= 50 || seen.is_power_of_two() {
+        let callers = callers();
+        tracing::warn!(
+            which,
+            record,
+            thread = call.thread,
+            other_thread = them,
+            object = format_args!("{:#x}", call.object),
+            owner = format_args!("{:#x}", call.owner),
+            way,
+            callers = %callers,
+            seen,
+            "list watch: two threads in the allocator's resize for one owner at once"
+        );
+    }
+}
+
 fn read(at: usize, into: &mut [u8]) -> bool {
     let mut done = 0;
     while done < into.len() {
@@ -572,6 +714,9 @@ fn run(base: usize) {
                 told = TOLD.load(Ordering::Relaxed),
                 flickers,
                 events = ?seen,
+                resizes = RESIZES.load(Ordering::Relaxed),
+                resize_overlaps = OVERLAPS.load(Ordering::Relaxed),
+                resize_no_slot = NO_SLOT.load(Ordering::Relaxed),
                 "list watch: still watching"
             );
         }
@@ -753,6 +898,36 @@ mod tests {
         put(&mut bytes, 0, [NONE, 1, NONE, NONE]);
         check(&bytes, t, &mut out);
         assert!(out.contains(&(Broken::Half, 0, 1)), "{out:?}");
+    }
+
+    #[test]
+    fn a_second_thread_in_the_resize_for_one_owner_is_told() {
+        let slots: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+        let on = |thread| Call {
+            thread,
+            object: 0,
+            owner: 0,
+        };
+        let before = OVERLAPS.load(Ordering::Relaxed);
+        // One thread in and out, then in again for itself: nothing told.
+        let a = inside(&slots, 7, "t", &on(100));
+        assert!(a.is_some());
+        let again = inside(&slots, 7, "t", &on(100));
+        leave(&slots, again, 7, "t", &on(100));
+        // Another owner on another thread: nothing told.
+        let b = inside(&slots, 8, "t", &on(200));
+        assert_eq!(OVERLAPS.load(Ordering::Relaxed), before);
+        // The same owner on another thread: told going in, and the first
+        // thread tells it going out.
+        let c = inside(&slots, 7, "t", &on(300));
+        assert_eq!(OVERLAPS.load(Ordering::Relaxed), before + 1);
+        leave(&slots, a, 7, "t", &on(100));
+        assert_eq!(OVERLAPS.load(Ordering::Relaxed), before + 2);
+        leave(&slots, c, 7, "t", &on(300));
+        leave(&slots, b, 8, "t", &on(200));
+        assert!(slots.iter().all(|s| s.load(Ordering::Relaxed) == 0));
+        // No record: no slot.
+        assert_eq!(inside(&slots, u32::MAX, "t", &on(100)), None);
     }
 
     #[test]
