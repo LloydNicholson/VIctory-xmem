@@ -170,12 +170,155 @@ pub fn start(base: usize) {
     {
         return;
     }
+    IMAGE.store(base, Ordering::Relaxed);
     let spawned = std::thread::Builder::new()
         .name("victory-list-watch".into())
         .spawn(move || run(base));
     if let Err(e) = spawned {
         tracing::warn!(%e, "list watch: no thread");
     }
+}
+
+/// The title's waits, checked while the watch is asked for. The title's
+/// recursive lock (acquired at `+0x4b40` of the main image) gives a waiter
+/// the lock as soon as its `WaitForSingleObject(semaphore, INFINITE)` (at
+/// `+0x569f0`) returns, whatever it returned: a wait that comes back early
+/// (a handle closed or not a semaphore) lets two threads in, which is what
+/// the table's links show when it breaks (one node put at a list's head
+/// twice). Every wait of no timeout that does not end with its object
+/// signalled is told, with the thread and where in the image it was called.
+pub fn import(name: &str, address: usize) -> usize {
+    if !wanted() {
+        return address;
+    }
+    let (which, ours) = match name {
+        "WaitForSingleObject" => (0, wait as *const () as usize),
+        "WaitForSingleObjectEx" => (1, wait_ex as *const () as usize),
+        "ReleaseSemaphore" => (2, release as *const () as usize),
+        _ => return address,
+    };
+    REAL_WAITS[which].store(address, Ordering::Relaxed);
+    ours
+}
+
+fn wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| std::env::var_os("VICTORY_LIST_WATCH").is_some_and(|v| v == "1"))
+}
+
+static REAL_WAITS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static IMAGE: AtomicUsize = AtomicUsize::new(0);
+static ODD_WAITS: AtomicU64 = AtomicU64::new(0);
+static FAILED_RELEASES: AtomicU64 = AtomicU64::new(0);
+const INFINITE: u32 = u32::MAX;
+const WAIT_IO_COMPLETION: u32 = 0xc0;
+
+unsafe extern "system" fn wait(object: *mut std::ffi::c_void, ms: u32) -> u32 {
+    let real: unsafe extern "system" fn(*mut std::ffi::c_void, u32) -> u32 =
+        // SAFETY: the system's function, stored before the title could call it.
+        unsafe { std::mem::transmute(REAL_WAITS[0].load(Ordering::Relaxed)) };
+    // SAFETY: the title's own call.
+    let result = unsafe { real(object, ms) };
+    if ms == INFINITE && result != 0 {
+        odd_wait("WaitForSingleObject", object as usize, result, false);
+    }
+    result
+}
+
+unsafe extern "system" fn wait_ex(object: *mut std::ffi::c_void, ms: u32, alertable: i32) -> u32 {
+    let real: unsafe extern "system" fn(*mut std::ffi::c_void, u32, i32) -> u32 =
+        // SAFETY: as in `wait`.
+        unsafe { std::mem::transmute(REAL_WAITS[1].load(Ordering::Relaxed)) };
+    // SAFETY: the title's own call.
+    let result = unsafe { real(object, ms, alertable) };
+    if ms == INFINITE && result != 0 && !(alertable != 0 && result == WAIT_IO_COMPLETION) {
+        odd_wait("WaitForSingleObjectEx", object as usize, result, alertable != 0);
+    }
+    result
+}
+
+unsafe extern "system" fn release(object: *mut std::ffi::c_void, count: i32, before: *mut i32) -> i32 {
+    let real: unsafe extern "system" fn(*mut std::ffi::c_void, i32, *mut i32) -> i32 =
+        // SAFETY: as in `wait`.
+        unsafe { std::mem::transmute(REAL_WAITS[2].load(Ordering::Relaxed)) };
+    // SAFETY: the title's own call.
+    let done = unsafe { real(object, count, before) };
+    if done == 0 {
+        // SAFETY: a plain query of this thread's own.
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        let seen = FAILED_RELEASES.fetch_add(1, Ordering::Relaxed) + 1;
+        if seen <= 20 || seen.is_power_of_two() {
+            let callers = callers();
+            tracing::warn!(
+                object = format_args!("{:#x}", object as usize),
+                count,
+                error,
+                thread = current_thread(),
+                callers = %callers,
+                seen,
+                "list watch: a ReleaseSemaphore of the title's failed"
+            );
+        }
+        // SAFETY: as above; what the title may ask about stays.
+        unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+    }
+    done
+}
+
+#[cold]
+fn odd_wait(name: &str, object: usize, result: u32, alertable: bool) {
+    // SAFETY: a plain query of this thread's own.
+    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    let seen = ODD_WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen <= 50 || seen.is_power_of_two() {
+        let callers = callers();
+        tracing::warn!(
+            name,
+            object = format_args!("{object:#x}"),
+            result = format_args!("{result:#x}"),
+            error,
+            alertable,
+            thread = current_thread(),
+            callers = %callers,
+            seen,
+            "list watch: a wait of the title's with no timeout ended without its object signalled"
+        );
+    }
+    // SAFETY: as above; what the title may ask about stays.
+    unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+}
+
+fn current_thread() -> u32 {
+    // SAFETY: a plain query.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+/// The calls above this one, as `+offset` in the main image where they are
+/// in it.
+fn callers() -> String {
+    let mut frames = [std::ptr::null_mut(); 8];
+    // SAFETY: `frames` holds as many as asked for.
+    let n = unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(
+            2,
+            frames.len() as u32,
+            frames.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    } as usize;
+    let base = IMAGE.load(Ordering::Relaxed);
+    frames[..n]
+        .iter()
+        .map(|&f| {
+            let f = f as usize;
+            if base != 0 && (base..base + (256 << 20)).contains(&f) {
+                format!("+{:#x}", f - base)
+            } else {
+                format!("{f:#x}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn read(at: usize, into: &mut [u8]) -> bool {

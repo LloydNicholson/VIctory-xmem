@@ -88,6 +88,14 @@ impl HostPolicy {
                 return Some(ours);
             }
         }
+        // With the list watch asked for, the title's waits are checked.
+        #[cfg(windows)]
+        if let ImportSymbol::Name { name, .. } = symbol {
+            let ours = victory_gpu::list_watch::import(name, address);
+            if ours != address {
+                return Some(ours);
+            }
+        }
         // With a timeline asked for, what threads wait with is wrapped.
         #[cfg(all(windows, feature = "diagnostics"))]
         if let ImportSymbol::Name { name, .. } = symbol {
