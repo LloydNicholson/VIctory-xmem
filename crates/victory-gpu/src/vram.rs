@@ -105,8 +105,10 @@ pub(crate) fn small_first() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_SMALL_FIRST"))
 }
 
-/// Since the start: host copies let go whose texture could keep such a
-/// copy, and those whose texture could not (not placed, one level, layers).
+/// Since the start, with `VICTORY_SMALL_FIRST`: host copies let go whose
+/// texture comes back small first, and those whose texture cannot (not
+/// placed, one level, layers). Without the switch nothing is counted: the
+/// layout it takes costs on the thread that lets copies go.
 pub(crate) static SMALL_LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The card's room for title memory at the last paging pass.

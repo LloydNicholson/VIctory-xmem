@@ -5624,7 +5624,7 @@ fn in_place_srv(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
 }
 
 pub(crate) fn placed_texture(view: &View) -> Option<PlacedView> {
-    placed(view, false)
+    placed(view, crate::resource::Asked::Slot)
 }
 
 /// [`placed_texture`] for the texture pass's own visit of a slot (or a draw
@@ -5632,10 +5632,16 @@ pub(crate) fn placed_texture(view: &View) -> Option<PlacedView> {
 /// grow whole there ([`crate::resource::want_level_shown`]), never while a
 /// slot is being made from it.
 pub(crate) fn placed_texture_growing(view: &View) -> Option<PlacedView> {
-    placed(view, true)
+    placed(view, crate::resource::Asked::Pass)
 }
 
-fn placed(view: &View, grow_small: bool) -> Option<PlacedView> {
+/// [`placed_texture`] for what needs every level now, a bake's source: a
+/// texture let go comes back whole ([`crate::resource::Asked::Copy`]).
+pub(crate) fn placed_texture_whole(view: &View) -> Option<PlacedView> {
+    placed(view, crate::resource::Asked::Copy)
+}
+
+fn placed(view: &View, asked: crate::resource::Asked) -> Option<PlacedView> {
     const BUFFER: u32 = 1;
     let View::Placed(false, resource, desc) = view else {
         return None;
@@ -5653,7 +5659,7 @@ fn placed(view: &View, grow_small: bool) -> Option<PlacedView> {
     } else {
         crate::resource::first_mip(desc)
     };
-    crate::resource::want_level_shown(texture.this(), first, grow_small);
+    crate::resource::want_level_shown(texture.this(), first, asked);
     Some(PlacedView {
         view: View::Shader(texture.this() as usize, desc[..10].try_into().ok()),
         _lease: texture,
