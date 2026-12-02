@@ -372,6 +372,8 @@ fn finish(jobs: Vec<Arc<Job>>) {
         for f in then.into_iter().flatten() {
             f();
         }
+        // A copy that came back small first (slice 2b): filled, it may grow.
+        crate::resource::small_filled(&job.copy, job.staging.memory as u64);
     }
     crate::descriptor::host::flip_now();
 }

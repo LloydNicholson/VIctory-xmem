@@ -278,6 +278,22 @@ pub(crate) fn levels_changed_after(start: u64) {
 
 static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+/// Host copies that came back small first (slice 2b), uploaded by a list:
+/// the submissions begun then, where the texture starts, and the copy.
+type SmallFilled = (u64, u64, std::sync::Arc<crate::resource::HostTexture>);
+static SMALL_FILLED_AFTER: Mutex<Vec<SmallFilled>> = Mutex::new(Vec::new());
+
+/// `copy`, which came back small first, is filled by an upload recorded now:
+/// once the submissions begun so far have run, it may grow
+/// ([`crate::resource::small_filled`]).
+pub(crate) fn small_filled_after(start: u64, copy: std::sync::Arc<crate::resource::HostTexture>) {
+    let after = crate::host::submissions().0;
+    SMALL_FILLED_AFTER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((after, start, copy));
+}
+
 /// Starts of placed textures whose host copy was let go to move it out of a
 /// texture block being emptied (`crate::resource` `move_out`): their slots are
 /// made due at the next texture pass ([`HostHeap::texture_slots_remapped`]).
@@ -2475,6 +2491,18 @@ impl HostHeap {
     pub(crate) fn texture_views_remade(&self) -> usize {
         if self.sampler {
             return 0;
+        }
+        {
+            let finished = crate::host::submissions().1;
+            let ready: Vec<SmallFilled> = {
+                let mut after = SMALL_FILLED_AFTER.lock().unwrap_or_else(|e| e.into_inner());
+                let (ready, wait) = after.drain(..).partition(|&(at, _, _)| at <= finished);
+                *after = wait;
+                ready
+            };
+            for (_, start, copy) in ready {
+                crate::resource::small_filled(&copy, start);
+            }
         }
         {
             let mut after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -5596,6 +5624,18 @@ fn in_place_srv(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
 }
 
 pub(crate) fn placed_texture(view: &View) -> Option<PlacedView> {
+    placed(view, false)
+}
+
+/// [`placed_texture`] for the texture pass's own visit of a slot (or a draw
+/// that reads it through a table): a copy that came back small first may
+/// grow whole there ([`crate::resource::want_level_shown`]), never while a
+/// slot is being made from it.
+pub(crate) fn placed_texture_growing(view: &View) -> Option<PlacedView> {
+    placed(view, true)
+}
+
+fn placed(view: &View, grow_small: bool) -> Option<PlacedView> {
     const BUFFER: u32 = 1;
     let View::Placed(false, resource, desc) = view else {
         return None;
@@ -5613,7 +5653,7 @@ pub(crate) fn placed_texture(view: &View) -> Option<PlacedView> {
     } else {
         crate::resource::first_mip(desc)
     };
-    crate::resource::want_level(texture.this(), first);
+    crate::resource::want_level_shown(texture.this(), first, grow_small);
     Some(PlacedView {
         view: View::Shader(texture.this() as usize, desc[..10].try_into().ok()),
         _lease: texture,

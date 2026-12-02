@@ -1546,6 +1546,16 @@ impl PreludeUpload {
         if self.staging.first == self.staging.level0 && self.copy.grown.swap(false, Relaxed) {
             crate::descriptor::host::levels_changed_after(self.staging.memory as u64);
         }
+        // A copy that came back small first (slice 2b) may grow once this
+        // upload has run.
+        if self.staging.first == self.staging.level0
+            && self.copy.small_first.load(Relaxed) == crate::resource::SMALL_MADE
+        {
+            crate::descriptor::host::small_filled_after(
+                self.staging.memory as u64,
+                self.copy.clone(),
+            );
+        }
         self.staging.note_held();
         let levels = self
             .staging

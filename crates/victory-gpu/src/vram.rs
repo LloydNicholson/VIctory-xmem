@@ -88,10 +88,22 @@ pub(crate) static SLOTS_AFTER_LET_GO: AtomicU64 = AtomicU64::new(0);
 /// Textures whose host copy was let go at least once.
 pub(crate) static TEXTURES_LET_GO: AtomicU64 = AtomicU64::new(0);
 
-/// Copies of only their first page's levels (slice 2b) that the textures
-/// whose host copy is let go now could keep: how many, and their bytes on
-/// the card. At most: such a copy would also go after ten minutes unused.
-pub(crate) static SMALL_AWAY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the start, slice 2b: host copies made with only their first page's
+/// levels for textures whose copy was let go, their bytes, those of them
+/// grown whole, and those that waited for room to grow.
+pub(crate) static SMALL_FIRST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Such copies that something still holds (the texture, a list, a slot): the
+/// textures shown with fewer levels than the title's, at most.
+pub(crate) static SMALL_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_SMALL_FIRST=1`: a texture whose host copy was let go comes back
+/// with only its first page's levels at first (a few KiB to upload; shown
+/// blurred instead of not at all), then grows whole.
+pub(crate) fn small_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SMALL_FIRST"))
+}
 
 /// Since the start: host copies let go whose texture could keep such a
 /// copy, and those whose texture could not (not placed, one level, layers).
@@ -114,7 +126,7 @@ fn since(last: &AtomicU64, now: u64) -> u64 {
 /// copies lost for it since the last line. MB, or counts; `-1`: the texture
 /// side has not looked lately.
 pub(crate) fn line() {
-    static LAST: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    static LAST: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
     let mb = |bytes: u64| bytes >> 20;
     let [budget, used, ..] = crate::host::host()
         .and_then(|h| h.video_memory())
@@ -145,6 +157,10 @@ pub(crate) fn line() {
         crate::draw::HEAP_TEXTURES_FULL.load(Relaxed),
         SMALL_LET_GO[0].load(Relaxed),
         SMALL_LET_GO[1].load(Relaxed),
+        SMALL_FIRST[0].load(Relaxed),
+        SMALL_FIRST[1].load(Relaxed),
+        SMALL_FIRST[2].load(Relaxed),
+        SMALL_FIRST[3].load(Relaxed),
     ];
     let [
         let_go,
@@ -156,6 +172,10 @@ pub(crate) fn line() {
         refused,
         small_eligible,
         small_ineligible,
+        small_first,
+        small_first_bytes,
+        small_grown,
+        small_parked,
     ] = std::array::from_fn(|i| since(&LAST[i], now[i]));
     let textures_let_go = TEXTURES_LET_GO.load(Relaxed);
     tracing::info!(
@@ -188,8 +208,11 @@ pub(crate) fn line() {
         textures_let_go,
         small_eligible,
         small_ineligible,
-        small_away = SMALL_AWAY[0].load(Relaxed),
-        small_away_mb = mb(SMALL_AWAY[1].load(Relaxed)),
+        small_first,
+        small_first_mb = mb(small_first_bytes),
+        small_grown,
+        small_parked,
+        small_held = SMALL_HELD.load(Relaxed),
         streamed_out,
         refused_passes = refused,
         "vram"
