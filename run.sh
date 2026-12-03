@@ -192,7 +192,10 @@ inhibit=()
 if command -v systemd-inhibit >/dev/null && systemd-inhibit --what=sleep:idle true 2>/dev/null; then
   inhibit=(systemd-inhibit --what=sleep:idle --who=VIctory "--why=game running ($mode)")
 fi
-if [ -n "${PROTON_DIR:-}" ]; then
+# Under Proton the run stays out of a namespace of its own, keeping the
+# input group's access to the pads; VICTORY_PROTON_WINESERVER needs one, for
+# its bind mount over Proton's wineserver.
+if [ -n "${PROTON_DIR:-}" ] && [ -z "${VICTORY_PROTON_WINESERVER:-}" ]; then
   "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
     "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 else
