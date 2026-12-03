@@ -667,7 +667,39 @@ fn load() -> Option<Um> {
         card_mb_for_title = vram.map_or(0, |(_, room)| room >> 20),
         "unified memory: title graphics memory is the card driver's own, shown to the title where it asks"
     );
+    calibrate_reads(&um);
     Some(um)
+}
+
+/// Picks how the CPU reads title memory on the card (texture refreshes,
+/// copies of buffers): [`crate::safecopy::calibrate`] on 2 MiB of the
+/// card's memory, let go again.
+fn calibrate_reads(um: &Um) {
+    const BYTES: usize = 2 << 20;
+    let Some((kind, _)) = um.vram else {
+        return;
+    };
+    let Some((memory, window)) = um.memory_of(BYTES as u64, kind) else {
+        return;
+    };
+    // SAFETY: the mapping of the memory just made, ours alone until it is
+    // freed below.
+    let (plain, streaming) = unsafe {
+        std::ptr::write_bytes(window as *mut u8, 0x5a, BYTES);
+        crate::safecopy::calibrate(window as *const u8, BYTES)
+    };
+    unsafe { (um.free)(um.device, memory, std::ptr::null()) };
+    crate::pull::CARD_READ_MB_S.store(plain.max(streaming) as u64, Ordering::Relaxed);
+    tracing::info!(
+        rep_movsb_mb_s = format_args!("{plain:.0}"),
+        streaming_mb_s = format_args!("{streaming:.0}"),
+        "unified memory: the CPU reads the card's memory by {}",
+        if streaming > plain {
+            "streaming loads"
+        } else {
+            "rep movsb"
+        }
+    );
 }
 
 fn get() -> Option<&'static Um> {
@@ -1785,7 +1817,7 @@ pub(crate) fn line() -> Option<String> {
         tracing::info!("{line}");
     }
     Some(format!(
-        "unified memory: {} MB in RAM, {} MB in VRAM in {pools} pools shown at {views} places; {} maps, {} unmaps; on the card {} ({} refused); {} title buffers and windows in place, {} of 64 KiB or more left to copies; {} MiB streamed from VRAM; texture versions: {} MiB skipped, {} MiB read, {partial} partial updates, {misses} audit misses",
+        "unified memory: {} MB in RAM, {} MB in VRAM in {pools} pools shown at {views} places; {} maps, {} unmaps; on the card {} ({} refused); {} title buffers and windows in place, {} of 64 KiB or more left to copies; {} MiB streamed from VRAM, {} MiB copied back by the card ({:.1} s); texture versions: {} MiB skipped, {} MiB read, {partial} partial updates, {misses} audit misses",
         s[0] >> 20,
         s[1] >> 20,
         s[2],
@@ -1795,7 +1827,43 @@ pub(crate) fn line() -> Option<String> {
         s[6],
         s[7],
         VRAM_READ.load(Ordering::Relaxed) >> 20,
+        crate::pull::PULLED[0].load(Ordering::Relaxed) >> 20,
+        crate::pull::PULLED[1].load(Ordering::Relaxed) as f64 / 1e6,
         skipped >> 20,
         read >> 20
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How fast the processor reads the card's memory each way
+    /// ([`crate::safecopy::calibrate`], on 4 MiB of it), and which way
+    /// [`calibrate_reads`] picked when the driver was loaded (ignored: a
+    /// measurement on the card).
+    #[test]
+    #[ignore]
+    fn card_read_speed() {
+        const BYTES: usize = 4 << 20;
+        let Some(um) = get() else {
+            println!("no unified memory: not the RADV that setup.sh builds");
+            return;
+        };
+        let Some((kind, _)) = um.vram else {
+            println!("the card's memory is out of the processor's reach (resizable BAR off)");
+            return;
+        };
+        let (memory, window) = um.memory_of(BYTES as u64, kind).expect("card memory");
+        // SAFETY: the mapping of the memory just made, ours alone until it
+        // is freed below.
+        let (plain, streaming) = unsafe {
+            std::ptr::write_bytes(window as *mut u8, 0x5a, BYTES);
+            crate::safecopy::calibrate(window as *const u8, BYTES)
+        };
+        unsafe { (um.free)(um.device, memory, std::ptr::null()) };
+        println!(
+            "the card's memory, four threads at once: rep movsb {plain:.0} MB/s, streaming loads {streaming:.0} MB/s"
+        );
+    }
 }

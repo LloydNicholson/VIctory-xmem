@@ -1241,6 +1241,8 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// Once used as a copy destination, the host allocation carries GPU data.
+    copy_destination: std::sync::atomic::AtomicBool,
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -1406,6 +1408,14 @@ pub(crate) fn want_level(this: This, first: u32) {
         return;
     };
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
+        return;
+    }
+    // The texture of a view a copy went into holds what title memory does
+    // not: made again from title memory it would lose that
+    // (`VICTORY_PLACED_COPIED`, [`placed_twins`]). It is made whole before
+    // it is first copied into (`crate::texture::twin_copy`), so this keeps
+    // a whole one.
+    if crate::texture::host_wrote(this as usize) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -2290,6 +2300,9 @@ fn move_out(waited: &[usize], all: &std::collections::BTreeSet<usize>) {
         let Ok(mut made) = r.host.made.try_lock() else {
             continue;
         };
+        if r.host.copy_destination.load(Relaxed) {
+            continue;
+        }
         let inside = made.as_ref().is_some_and(|(host, twin)| {
             twin.is_none() && host.piece.is_some_and(|p| waited.contains(&p.block()))
         });
@@ -2365,7 +2378,7 @@ fn take_idle(
     }
     let (host, _) = {
         let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-        if !sole_idle(r, &made, idle_ms) {
+        if r.host.copy_destination.load(Relaxed) || !sole_idle(r, &made, idle_ms) {
             return None;
         }
         let cost = made.as_ref()?.0.bytes;
@@ -2466,6 +2479,7 @@ pub(crate) fn let_go_idle() {
                 idle_ms,
                 back: 0,
                 room,
+                room_ms: idle_ms,
             }
         }
     };
@@ -2593,14 +2607,21 @@ pub(crate) fn let_go_idle() {
             if room >= keep.room {
                 break;
             }
-            if let Some(host) = take_idle(i.at, idle_ms, age, &mut grace) {
+            // For room, only what was idle as long as the textures' own
+            // share of the card asks (`host::vram_plan`): the list is in
+            // the order of the last use, the longest idle first.
+            if let Some(host) = take_idle(i.at, keep.room_ms, age, &mut grace) {
                 room += gone(host, i.at, 2);
             }
         }
         // `VICTORY_POOL_MOVE=1`: the blocks waited out still hold textures in use, so they never empty while
         // the world streams (issue #21: "8 emptying", none returned). Move those textures out.
-        if pool_move_on() {
-            let waited: Vec<usize> = (0..blocks.len()).filter(|&b| fate[b] == Fate::WaitedOut).collect();
+        if pool_move_on()
+            && (!open || memory.is_some_and(|[budget, used, ..]| used >= budget / 100 * 90))
+        {
+            let waited: Vec<usize> = (0..blocks.len())
+                .filter(|&b| fate[b] == Fate::WaitedOut)
+                .collect();
             if !waited.is_empty() {
                 move_out(&waited, &all);
             }
@@ -2621,6 +2642,7 @@ pub(crate) fn let_go_idle() {
             went,
             bytes,
             idle_ms,
+            room_ms = keep.room_ms,
             back = keep.back,
             room = keep.room,
             emptied,
@@ -2899,6 +2921,34 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, true).map(|made| made.0)
 }
 
+/// A GPU write needs a whole copy before it records any commands. Once the
+/// GPU owns any mip, growing from title memory would lose written texels.
+#[cfg(windows)]
+pub(crate) fn copy_target(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() || resource(this).desc.dimension == BUFFER {
+        return None;
+    }
+    resource(this)
+        .host
+        .copy_destination
+        .store(true, std::sync::atomic::Ordering::Release);
+    want_level(this, 0);
+    host_copy(this)
+}
+
+/// Translate the title's mip, array slice and plane to the host copy's layout.
+#[cfg(windows)]
+pub(crate) fn host_subresource(this: This, copy: &HostTexture, sub: u32) -> Option<u32> {
+    let d = &resource(this).desc;
+    // A resource with implicit mip levels keeps the original indexing, too.
+    if copy.base == 0 {
+        return Some(sub);
+    }
+    let mips = u32::from(d.mip_levels);
+    let mip = (sub % mips).checked_sub(copy.base)?;
+    Some((sub / mips) * (mips - copy.base) + mip)
+}
+
 #[cfg(windows)]
 pub(crate) fn in_existing_heap(
     v: crate::descriptor::View,
@@ -3174,6 +3224,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            copy_destination: Default::default(),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -3534,6 +3585,26 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
     ))
 }
 
+/// Whether `desc` is a linear 2D texture with one mip, one slice and no
+/// MSAA: the form of the phone camera's photo target.
+fn is_linear_render_target(desc: &ResourceDesc) -> bool {
+    const TEXTURE_2D: u32 = 3;
+    const LINEAR: u32 = 0x100;
+    desc.dimension == TEXTURE_2D
+        && desc.layout == LINEAR
+        && desc.sample_count == 1
+        && desc.depth_or_array_size == 1
+        && desc.mip_levels == 1
+}
+
+/// The kind of a linear 2D texture with one mip, one slice and no MSAA: the
+/// form of the phone camera's photo target.
+#[cfg(windows)]
+pub(crate) fn linear_render_target_kind(this: This) -> Option<(u64, u32, u32)> {
+    let (_, desc) = texture_memory(this)?;
+    is_linear_render_target(&desc).then_some((desc.width, desc.height, desc.format))
+}
+
 /// Texture `this`'s console layout (one plane), where it lies in title
 /// memory and the bytes that layout takes, for `crate::texback`; `None` for
 /// a buffer or a texture with planes.
@@ -3582,6 +3653,84 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<Placed> 
         .get(&(address, key))
         .or_else(|| map.get(&(address, *desc)))?;
     Some(Placed::retain(*found as This))
+}
+
+/// Whether a copy into a title texture also goes into the textures of the
+/// views placed over it before (`VICTORY_PLACED_COPIED=1`; off by default).
+///
+/// The title's decoration bake copies its result (a character's make-up,
+/// stubble, tattoos, the prints on its clothes) into a block-compressed
+/// texture and samples it through a view placed at the same address, often
+/// in another block format (a BC3 texture written, a BC7 view sampled). On
+/// the console those are the same bytes. Here the view has a texture of its
+/// own ([`texture_at`]), filled from title memory, which the copy never
+/// reaches: the face or the garment showed zeros, or whatever lay in that
+/// memory before, where the bake's result belongs.
+///
+/// With the switch each copy into a title texture is made into the textures
+/// of the views placed over it that are laid out alike ([`placed_twins`],
+/// `crate::texture::twin_copy`), those are never filled from title memory
+/// again, and the slots that show them are made again once the copy has
+/// run. After trustno1-coder/VIctory-NVIDIA `e530c003`
+/// (aventureroestelar-source, from ScarlettPort) and `523485ba` (mikey: the
+/// twin's own level); the copy goes through a buffer, since the host copies
+/// between two block formats in no other way.
+#[cfg(windows)]
+pub(crate) fn placed_copied() -> bool {
+    #[cfg(test)]
+    match PLACED_COPIED_IN_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_COPIED"))
+}
+
+/// A test's choice for [`placed_copied`]: 0 the switch, 1 off, 2 on.
+#[cfg(all(windows, test))]
+pub(crate) static PLACED_COPIED_IN_TEST: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// The levels of a view's texture with description words `view` if it is
+/// laid out as the texture with words `written` at the same address, so
+/// that a copy into a level of that one is a copy into the same level of
+/// this one: the same dimension, width, height and layers, elements or
+/// blocks of the same size, and no more levels. `None` if not.
+pub(crate) fn twin_levels(view: &[u32; 14], written: &[u32; 14]) -> Option<u32> {
+    let block = |f: u32| element(pc_format(f));
+    let levels = view[7] >> 16;
+    (view[0] == written[0]
+        && (view[4], view[5], view[6]) == (written[4], written[5], written[6])
+        && view[7] & 0xFFFF == written[7] & 0xFFFF
+        && (1..=written[7] >> 16).contains(&levels)
+        && block(view[8]).is_some()
+        && block(view[8]) == block(written[8]))
+    .then_some(levels)
+}
+
+/// The textures [`texture_at`] made for views placed where title texture
+/// `this` lies, laid out alike ([`twin_levels`]), each with its levels:
+/// what a copy into `this` is made into as well ([`placed_copied`]; none
+/// without the switch).
+#[cfg(windows)]
+pub(crate) fn placed_twins(this: This) -> Vec<(Placed, u32)> {
+    if this.is_null() || !placed_copied() {
+        return Vec::new();
+    }
+    let Some((at, d)) = texture_memory(this) else {
+        return Vec::new();
+    };
+    // SAFETY: 56 bytes in the description's layout.
+    let words = unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() };
+    let address = at as u64;
+    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    map.range((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .filter(|&(_, &r)| r != this as usize)
+        .filter_map(|((_, k), &r)| {
+            twin_levels(k, &words).map(|levels| (Placed::retain(r as This), levels))
+        })
+        .collect()
 }
 
 /// From which level on the title texture's host copy was filled, and from
@@ -3856,6 +4005,12 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+    #[cfg(windows)]
+    mod native_triangle {
+        use super::*;
+        include!("resource/native_triangle_test.rs");
+    }
+
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {
         // DXGI_FORMAT values: 60 R8_TYPELESS, 61 R8_UNORM, 62 R8_UINT,
@@ -3910,6 +4065,38 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    #[test]
+    fn only_the_phone_photo_shape_is_a_linear_render_target() {
+        let photo = ResourceDesc {
+            width: 960,
+            height: 536,
+            format: 28,
+            layout: 0x100,
+            ..texture(960, 536, 28, 1)
+        };
+        assert!(is_linear_render_target(&photo));
+        assert!(!is_linear_render_target(&ResourceDesc {
+            layout: 0,
+            ..photo
+        }));
+        assert!(!is_linear_render_target(&ResourceDesc {
+            mip_levels: 2,
+            ..photo
+        }));
+        assert!(!is_linear_render_target(&ResourceDesc {
+            sample_count: 2,
+            ..photo
+        }));
+        assert!(!is_linear_render_target(&ResourceDesc {
+            depth_or_array_size: 2,
+            ..photo
+        }));
+        assert!(!is_linear_render_target(&ResourceDesc {
+            dimension: BUFFER,
+            ..photo
+        }));
     }
 
     fn heap(size: u64) -> This {
@@ -5369,15 +5556,320 @@ float4 lit() : SV_Target { return 1.0; }
         // SAFETY: a live texture.
         let d = unsafe { copy.texture.GetDesc() };
         assert_eq!((copy.base, d.Width, d.Height, d.MipLevels), (2, 64, 64, 7));
+        assert_eq!(host_subresource(texture, &copy, 0), None);
+        assert_eq!(host_subresource(texture, &copy, 2), Some(0));
+        assert_eq!(host_subresource(texture, &copy, 8), Some(6));
         want_level(texture, 5);
         assert_eq!(host_copy(texture).unwrap().serial, copy.serial);
-        want_level(texture, 0);
-        let more = host_copy(texture).unwrap();
+        let more = copy_target(texture).unwrap();
         // SAFETY: as above.
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(
             more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed)
+        );
+        want_level(texture, 0);
+        assert_eq!(host_copy(texture).unwrap().serial, more.serial);
+    }
+
+    /// A view's texture takes a copy into the texture under it only where
+    /// the two are laid out alike: the same size and layers, blocks of the
+    /// same size, and no more levels than the written one
+    /// (`VICTORY_PLACED_COPIED`, after VIctory-NVIDIA `e530c003`'s
+    /// `placed_twins`).
+    #[test]
+    fn a_view_is_a_twin_of_the_texture_under_it_where_they_are_laid_out_alike() {
+        // Words: dimension, .., width (4, 5), height, layers | levels << 16, format.
+        let words = |width: u32, height: u32, layers: u32, levels: u32, format: u32| {
+            [
+                3,
+                0,
+                0,
+                0,
+                width,
+                0,
+                height,
+                levels << 16 | layers,
+                format,
+                1,
+                0,
+                0,
+                0,
+                0,
+            ]
+        };
+        // A BC3 texture of 11 levels a bake copies into (77), a BC7 view of
+        // 9 levels over it (98): blocks of 16 bytes both.
+        let written = words(1024, 1024, 1, 11, 77);
+        assert_eq!(twin_levels(&words(1024, 1024, 1, 9, 98), &written), Some(9));
+        assert_eq!(
+            twin_levels(&words(1024, 1024, 1, 11, 78), &written),
+            Some(11),
+            "the same format's sRGB"
+        );
+        // Not alike: more levels than were written, none, another size,
+        // other layers, blocks of 8 bytes (BC1), plain texels, a volume.
+        assert_eq!(twin_levels(&words(1024, 1024, 1, 12, 98), &written), None);
+        assert_eq!(twin_levels(&words(1024, 1024, 1, 0, 98), &written), None);
+        assert_eq!(twin_levels(&words(512, 512, 1, 9, 98), &written), None);
+        assert_eq!(twin_levels(&words(1024, 1024, 6, 9, 98), &written), None);
+        assert_eq!(twin_levels(&words(1024, 1024, 1, 9, 71), &written), None);
+        assert_eq!(twin_levels(&words(1024, 1024, 1, 9, 28), &written), None);
+        let mut volume = words(1024, 1024, 1, 9, 98);
+        volume[0] = 4;
+        assert_eq!(twin_levels(&volume, &written), None);
+        // A format with no known element is nobody's twin.
+        assert_eq!(
+            twin_levels(&words(8, 8, 1, 1, 200), &words(8, 8, 1, 1, 200)),
+            None
+        );
+    }
+
+    /// `VICTORY_PLACED_COPIED`'s case: the title places a one-level BC7 sRGB
+    /// view over a BC7 texture of two levels **before** it copies into that
+    /// texture. The view's texture is made then (and would be filled from
+    /// title memory, which the copy never reaches). The copy that follows
+    /// reaches it only with the switch: without it the view's texture is
+    /// left as it was, for good. Synthetic blocks.
+    ///
+    /// `xw test --locked -p victory-gpu --lib -- --ignored placed_copied_card --nocapture --test-threads=1`
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs the card: records and runs a title list"]
+    fn placed_copied_card() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = crate::host::host().expect("a host GPU");
+        let null = std::ptr::null();
+        let iid = &RESOURCE_IIDS[0];
+        const COPY_DEST: u32 = 0x400;
+        #[repr(C)]
+        struct Location {
+            resource: This,
+            kind: u32,
+            footprint: PlacedFootprint,
+        }
+        type Copy =
+            extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
+        let queue_iid = guid(
+            0x0ec870a6,
+            0x5d7e,
+            0x4c22,
+            [0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed],
+        );
+        let allocator_iid = guid(
+            0x6102dee4,
+            0xaf59,
+            0x4b09,
+            [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24],
+        );
+        let list_iid = guid(
+            0x5b160d0f,
+            0xac1b,
+            0x4185,
+            [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55],
+        );
+        // What level 0 of the view's texture holds after a title copy into
+        // level 0 of the texture under it, with the switch `on` or off: the
+        // first 16 bytes of each of its two rows of blocks, and what the
+        // copy wrote there.
+        let run = |on: bool, late: bool| -> (Vec<u8>, Vec<u8>) {
+            PLACED_COPIED_IN_TEST
+                .store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            // BC7_UNORM, 8x8, two levels: the texture the title copies into.
+            let (mut baked, mut source) = (null, null);
+            assert_eq!(
+                create_committed(
+                    null,
+                    &PROPERTIES,
+                    0,
+                    &texture(8, 8, 98, 2),
+                    COPY_DEST,
+                    null.cast(),
+                    iid,
+                    &mut baked
+                ),
+                S_OK
+            );
+            assert_eq!(
+                create_committed(
+                    null,
+                    &PROPERTIES,
+                    0,
+                    &buffer(1024),
+                    0,
+                    null.cast(),
+                    iid,
+                    &mut source
+                ),
+                S_OK
+            );
+            let (data, _) = buffer_bytes(source).unwrap();
+            // SAFETY: the buffer holds 1024 bytes.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(data, 1024) };
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = (i * 11 % 239) as u8 | 1;
+            }
+            let wanted = [bytes[..16].to_vec(), bytes[256..272].to_vec()].concat();
+            // The view first: BC7_UNORM_SRGB, 8x8, one level, at the
+            // texture's address, and its host copy made (as a slot served
+            // before the copy has it).
+            let (at, _) = texture_memory(baked).unwrap();
+            let words = [3, 0, 0, 0, 8, 0, 8, (1 << 16) | 1, 99, 1, 0, 0, 0, 0];
+            let make_view = || {
+                let view = texture_at(at as u64, &words).unwrap();
+                assert!(host_resource(view.this()).is_some());
+                view
+            };
+            let placed = (!late).then(make_view);
+            assert_eq!(
+                placed_twins(baked).len(),
+                usize::from(on && !late),
+                "the view is the texture's twin with the switch"
+            );
+            // The title's copy: a buffer's blocks into level 0.
+            let (mut queue, mut allocator, mut list) = (null, null, null);
+            let queue_desc = [0u32; 4];
+            assert_eq!(
+                crate::queue::create(null, queue_desc.as_ptr().cast(), &queue_iid, &mut queue),
+                S_OK
+            );
+            assert_eq!(
+                crate::list::create_allocator(null, 0, &allocator_iid, &mut allocator),
+                S_OK
+            );
+            assert_eq!(
+                crate::list::create_list(null, 0, 0, allocator, null, &list_iid, &mut list),
+                S_OK
+            );
+            let rows = PlacedFootprint {
+                offset: 0,
+                format: 98,
+                width: 8,
+                height: 8,
+                depth: 1,
+                row_pitch: 256,
+            };
+            let to = Location {
+                resource: baked,
+                kind: 0,
+                footprint: PlacedFootprint { offset: 0, ..rows },
+            };
+            let from = Location {
+                resource: source,
+                kind: 1,
+                footprint: rows,
+            };
+            slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from, null.cast());
+            slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
+            slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
+            crate::queue::before_sync();
+            crate::host::settle_for_fence();
+            let placed = placed.unwrap_or_else(make_view);
+            let view = placed.this();
+            assert_eq!(
+                crate::texture::host_wrote(view as usize),
+                on && !late,
+                "the view counts as written by the host with the switch"
+            );
+            // The view's host copy, level 0, read back.
+            let back = host.new_list().unwrap();
+            crate::list::ensure_state(&back, view, 0x800);
+            let texture = host_resource(view).unwrap();
+            if late {
+                crate::texture::upload(&back, view, texture);
+            }
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 1024,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation; an open list given locations of live
+            // resources; the copy has finished when the buffer is mapped.
+            let read = unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut buffer,
+                    )
+                    .unwrap();
+                let buffer = buffer.unwrap();
+                let into = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&buffer),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(99),
+                                Width: 8,
+                                Height: 8,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                let out = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: 0,
+                    },
+                };
+                back.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+                back.close();
+                host.execute(&[&back]);
+                let mut mapped = std::ptr::null_mut();
+                buffer
+                    .Map(
+                        0,
+                        Some(&D3D12_RANGE {
+                            Begin: 0,
+                            End: 1024,
+                        }),
+                        Some(&mut mapped),
+                    )
+                    .unwrap();
+                let all = std::slice::from_raw_parts(mapped.cast::<u8>(), 1024);
+                [all[..16].to_vec(), all[256..272].to_vec()].concat()
+            };
+            PLACED_COPIED_IN_TEST.store(0, std::sync::atomic::Ordering::Relaxed);
+            (read, wanted)
+        };
+        let (with, wanted) = run(true, false);
+        assert_eq!(
+            with, wanted,
+            "with the switch the copy reaches the view placed before it"
+        );
+        let (late, wanted) = run(true, true);
+        assert_eq!(
+            late, wanted,
+            "the later view gets the GPU-written blocks at first use"
+        );
+        let (without, wanted) = run(false, false);
+        assert_ne!(
+            without, wanted,
+            "without it the view keeps what it had: the copy never reaches it"
+        );
+        println!(
+            "placed copied: the view placed before the copy holds its blocks with the switch, not without"
         );
     }
 }

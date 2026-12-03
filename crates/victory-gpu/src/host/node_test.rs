@@ -1,6 +1,6 @@
 //! Whether the card runs the console's ray-tracing node test itself: the
-//! translator's probe program (`victory_shader::emit::node_probe`) run once
-//! over its own node. Asked once, when the device is made, and only of a
+//! translator's probe program (`victory_shader::emit::node_probe`) run over
+//! freshly built mixed nodes. Asked once when the device is made, and only of a
 //! driver that says it has the instruction (`crate::um::card_tests_nodes`):
 //! a shader compiler that does not know the probe's operation refuses the
 //! pipeline, and the node test stays inline code.
@@ -12,8 +12,8 @@
 //! device, gone when it ends.
 
 use victory_shader::emit::{
-    NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_FOUND, NODE_PROBE_RESULT, ROOT_CBV_SPACE,
-    node_probe, node_probe_node,
+    NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_RESULT, ROOT_CBV_SPACE,
+    node_probe, node_probe_matches, node_probe_writer,
 };
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -77,11 +77,10 @@ pub fn standalone() -> i32 {
 
 pub(super) fn runs(device: &ID3D12Device) -> bool {
     match run(device) {
-        Ok(found) if found == NODE_PROBE_FOUND => true,
+        Ok(found) if node_probe_matches(&found) => true,
         Ok(found) => {
             tracing::warn!(
                 ?found,
-                wanted = ?NODE_PROBE_FOUND,
                 "the card's ray-tracing node test returns something else than the console's"
             );
             false
@@ -93,7 +92,7 @@ pub(super) fn runs(device: &ID3D12Device) -> bool {
     }
 }
 
-fn run(device: &ID3D12Device) -> windows::core::Result<[u32; 4]> {
+fn run(device: &ID3D12Device) -> windows::core::Result<[[u32; 4]; NODE_PROBE_CASES]> {
     let source = format!(
         "#define RS \"UAV(u0, space={ROOT_CBV_SPACE})\"\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() {{}}\n"
     );
@@ -103,19 +102,23 @@ fn run(device: &ID3D12Device) -> windows::core::Result<[u32; 4]> {
         windows::core::s!("cs_5_1"),
     )?;
     let code = node_probe();
+    let writer = node_probe_writer();
     // SAFETY: plain object creation; the code lives through the calls. The
     // buffer is mapped for its life and read after its one list has run.
     unsafe {
         let root: ID3D12RootSignature = device.CreateRootSignature(0, &signature)?;
-        let pso: ID3D12PipelineState =
+        let pipeline = |shader: &[u8]| {
             device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: code.as_ptr().cast(),
-                    BytecodeLength: code.len(),
+                    pShaderBytecode: shader.as_ptr().cast(),
+                    BytecodeLength: shader.len(),
                 },
                 ..Default::default()
-            })?;
+            })
+        };
+        let reader: ID3D12PipelineState = pipeline(&code)?;
+        let writer: ID3D12PipelineState = pipeline(&writer)?;
         let mut buffer: Option<ID3D12Resource> = None;
         device.CreateCommittedResource(
             &D3D12_HEAP_PROPERTIES {
@@ -148,8 +151,6 @@ fn run(device: &ID3D12Device) -> windows::core::Result<[u32; 4]> {
         buffer.Map(0, None, Some(&mut data))?;
         let words = data.cast::<u32>();
         std::ptr::write_bytes(words, 0, NODE_PROBE_BYTES as usize / 4);
-        let node = node_probe_node();
-        std::ptr::copy_nonoverlapping(node.as_ptr(), words, node.len());
         let at = buffer.GetGPUVirtualAddress();
         let address = words.add(NODE_PROBE_ADDRESS as usize / 4);
         address.write_volatile((at >> 8) as u32);
@@ -161,9 +162,15 @@ fn run(device: &ID3D12Device) -> windows::core::Result<[u32; 4]> {
         let allocator: ID3D12CommandAllocator =
             device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
         let list: ID3D12GraphicsCommandList =
-            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, &pso)?;
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, &writer)?;
         list.SetComputeRootSignature(&root);
         list.SetComputeRootUnorderedAccessView(0, at);
+        list.Dispatch(1, 1, 1);
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        }]);
+        list.SetPipelineState(&reader);
         list.Dispatch(1, 1, 1);
         list.Close()?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -179,10 +186,12 @@ fn run(device: &ID3D12Device) -> windows::core::Result<[u32; 4]> {
         done?;
         if fence.GetCompletedValue() < 1 {
             // What was sent may still write the buffer: it is left alive.
-            std::mem::forget((buffer, list, allocator, pso, root, queue, fence));
+            std::mem::forget((buffer, list, allocator, reader, writer, root, queue, fence));
             return Err(windows::core::Error::empty());
         }
         let result = words.add(NODE_PROBE_RESULT as usize / 4);
-        Ok(std::array::from_fn(|k| result.add(k).read_volatile()))
+        Ok(std::array::from_fn(|n| {
+            std::array::from_fn(|k| result.add(4 * n + k).read_volatile())
+        }))
     }
 }

@@ -28,8 +28,11 @@ mod crash;
 pub mod descriptor_sites;
 pub mod call_hook;
 pub mod detail;
+pub mod dualsense;
 pub mod frame_rate;
+pub mod haptics;
 pub mod keyboard_events;
+pub mod pad_effects;
 pub mod prepare;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;

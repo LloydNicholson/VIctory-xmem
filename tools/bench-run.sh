@@ -31,8 +31,8 @@ for _ in $(seq 60); do
 done
 sleep 8
 
-# Press A to enter world from start screen
-"$root/tools/savectl.sh" keys A,1000,A >/dev/null 2>&1 || true
+# Enter the world by hand; sampling starts once draws > 2000.
+echo "Enter the world; waiting for gameplay..."
 
 # Wait for in-world (draws > 2000) and then let it settle for 15s, collecting 3 samples
 samples=()

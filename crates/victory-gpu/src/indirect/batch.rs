@@ -96,9 +96,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[2] = 0;
             }
             asked = record[0];
-            // MESH_X (`super::mesh_x`): y and z are not read.
-            record[1] = MESH_X ? 1u : min(record[1], 1u);
-            record[2] = MESH_X ? 1u : min(record[2], 1u);
+            // The counts after the first mean nothing (`super::one_dim`).
+            bool one = ONE_DIM && record[0] > 0;
+            record[1] = one ? 1u : min(record[1], 1u);
+            record[2] = one ? 1u : min(record[2], 1u);
             cost = record[0] * record[1] * record[2] * 128u;
         }
         cost *= job.x >> 16;

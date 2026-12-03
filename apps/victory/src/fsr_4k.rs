@@ -1,10 +1,29 @@
-//! Series X SDR 4K profiles for the title's PC FidelityFX dispatch.
+//! Series X SDR profiles for the title's PC FidelityFX dispatch.
 use anyhow::{Context, Result, ensure};
 use victory_loader::PreparedImage;
 
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: [u8; 16] = [0, 15, 0, 0, 112, 8, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0];
+pub(super) const STOCK_OUTPUT: [u32; 2] = [3840, 2160];
+
+/// The output FSR upscales to: `VICTORY_OUTPUT` when it is set (one of the
+/// title's modes), else the stock 3840x2160. Unlike the title's own
+/// upscaler, FSR keeps 4K as its default.
+pub(super) fn requested_output() -> Result<[u32; 2]> {
+    match std::env::var("VICTORY_OUTPUT") {
+        Err(std::env::VarError::NotPresent) => Ok(STOCK_OUTPUT),
+        Ok(value) if value.trim() == "native" => Ok(STOCK_OUTPUT),
+        Ok(value) => victory_loader::resolution::parse_output(&value)
+            .map(|(w, h)| [w, h])
+            .with_context(|| {
+                format!(
+                    "VICTORY_OUTPUT={value}: expected one of the title's modes: 1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160"
+                )
+            }),
+        Err(error) => Err(error.into()),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FsrPreset {
@@ -61,93 +80,19 @@ impl FsrPreset {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn render_size(self) -> [u32; 2] {
-        render_size(STOCK_OUTPUT, self.render_scale())
+    pub(super) fn render_size(self, output: [u32; 2]) -> [u32; 2] {
+        output.map(|size| (size as f32 * self.render_scale()) as u32)
     }
 }
 
-/// The title's stock Series X output, which an FSR session keeps unless
-/// `VICTORY_FSR_OUTPUT` names another.
-pub(super) const STOCK_OUTPUT: (u32, u32) = (3840, 2160);
-
-/// `VICTORY_FSR_SCALE=<s>`, 0.5 to 1.0: the share of the output an FSR
-/// session renders at, in place of its preset's (2/3, 1/1.7, 1/2). Pick
-/// one that gives a whole render size: into 2560x1440, the Quality preset's
-/// 2/3 is 1706.67 pixels wide (the title drops the fraction, so the two
-/// axes scale differently); 0.75 renders exactly 1920x1080.
-///
-/// Known: with FSR 4 (seen with Performance into 4K) the tree shadow by the
-/// car at the opening spot flickers very fast and constantly; with the
-/// title's own upscaler it does not (the user, watching both at the same
-/// spot). Cause not found. Not the fractional render size (whole sizes
-/// flicker too) and not the jitter sequence (the same 18 phases as without
-/// the flicker). Grabbing the window at 5 or 15 fps did not see it, and
-/// even showed the shadow dropping out with the own upscaler instead: an
-/// every-frame flicker aliases at those rates, so such grabs cannot judge
-/// it (a grab of every presented frame might).
-pub(super) fn requested_scale() -> Result<Option<f32>> {
-    scale_from(std::env::var("VICTORY_FSR_SCALE").ok().as_deref())
-}
-
-fn scale_from(spec: Option<&str>) -> Result<Option<f32>> {
-    let Some(spec) = spec else { return Ok(None) };
-    let scale: f32 = spec
-        .trim()
-        .parse()
-        .ok()
-        .filter(|s| (0.5..=1.0).contains(s))
-        .with_context(|| format!("VICTORY_FSR_SCALE={spec}: expected 0.5 to 1.0"))?;
-    Ok(Some(scale))
-}
-
-/// The size the title renders at for `output` and `scale`: it multiplies
-/// the output size by the scale and drops the fraction.
-pub(super) fn render_size(output: (u32, u32), scale: f32) -> [u32; 2] {
-    [output.0 as f32, output.1 as f32].map(|size| (size * scale) as u32)
-}
-
-/// Whether `output` times `scale` is a whole number of pixels both ways.
-pub(super) fn whole(output: (u32, u32), scale: f32) -> bool {
-    [output.0, output.1].iter().all(|&size| (size as f32 * scale).fract() == 0.0)
-}
-
-/// `VICTORY_FSR_OUTPUT=<w>x<h>`: the output an FSR session upscales into,
-/// one of the title's modes (e.g. 2560x1440: the post-processing and the
-/// upscaling run at 1440p, not 4K). Unset: the stock 3840x2160.
-///
-/// Known: into 2560x1440 the HUD, menus and weapon wheel come out too big.
-/// Not FSR's doing: without FSR (`VICTORY_OUTPUT`) they are too big at a
-/// 1440p output as well, and more so at 1080p; only a 3840x2160 output
-/// looked right. The title lays its UI out for the 4K output; not the
-/// display it is told of (4K either way). Where it takes that size is not
-/// found yet.
-pub(super) fn requested_output() -> Result<(u32, u32)> {
-    output_from(std::env::var("VICTORY_FSR_OUTPUT").ok().as_deref())
-}
-
-fn output_from(spec: Option<&str>) -> Result<(u32, u32)> {
-    match spec {
-        None => Ok(STOCK_OUTPUT),
-        Some(spec) => victory_loader::resolution::parse_output(spec).with_context(|| {
-            format!(
-                "VICTORY_FSR_OUTPUT={spec}: expected one of the title's modes: 3840x2160, 2560x1440, 1920x1080, 1664x936, 1280x720"
-            )
-        }),
-    }
-}
-
-pub(super) fn prepare_fsr_4k(
+pub(super) fn prepare_fsr(
     image: &mut PreparedImage,
     preset: FsrPreset,
-    output: (u32, u32),
-    scale: f32,
+    output: [u32; 2],
 ) -> Result<()> {
-    // The stock FSR branch loads 2/3; any other scale is a private literal.
-    let custom = scale != 2.0 / 3.0;
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
-        "FSR at 4K is unavailable for this retail game build"
+        "FSR is unavailable for this retail game build"
     );
     ensure!(
         *field::<16>(image, SDR_MODE)? == STOCK_SDR_MODE,
@@ -170,7 +115,7 @@ pub(super) fn prepare_fsr_4k(
     );
     const NATIVE_LOAD: u32 = 0x028e_f6a8;
     const QUALITY_LOAD: u32 = 0x028e_f6b2;
-    if custom {
+    if preset != FsrPreset::Quality {
         ensure!(
             *field::<10>(image, NATIVE_LOAD)?
                 == [0xc5, 0xfa, 0x10, 0x05, 0x28, 0x78, 0x6d, 0x03, 0xeb, 0x08]
@@ -178,6 +123,9 @@ pub(super) fn prepare_fsr_4k(
                     == [0xc5, 0xfa, 0x10, 0x05, 0xa2, 0xe2, 0x86, 0x03],
             "Unexpected Series X FSR scale instructions"
         );
+    }
+    if output != STOCK_OUTPUT {
+        victory_loader::resolution::prepare_output(image, output[0], output[1])?;
     }
     // The original selector has already run its capability check. An
     // explicit FSR session uses renderer 7 every time it queries this.
@@ -199,12 +147,12 @@ pub(super) fn prepare_fsr_4k(
         0xeb,
         0x0a,
     ];
-    if custom {
+    if preset != FsrPreset::Quality {
         // The jump makes the native-scale instruction unreachable. Reuse
         // its RIP operand bytes for a private literal, leaving the constants
         // used by other passes unchanged.
         let local_scale = NATIVE_LOAD + 4;
-        *field::<4>(image, local_scale)? = scale.to_le_bytes();
+        *field::<4>(image, local_scale)? = preset.render_scale().to_le_bytes();
         let displacement = local_scale as i32 - (QUALITY_LOAD as i32 + 8);
         *field::<4>(image, QUALITY_LOAD + 4)? = displacement.to_le_bytes();
     }
@@ -212,18 +160,10 @@ pub(super) fn prepare_fsr_4k(
         renderer = 7,
         preset = preset.name(),
         quality = preset.mode(),
-        scale,
-        expected_render = ?render_size(output, scale),
-        output = ?[output.0, output.1],
-        "Selected Series X FSR with the stock 4K frontend"
+        expected_render = ?preset.render_size(output),
+        ?output,
+        "Selected Series X FSR"
     );
-    if !whole(output, scale) {
-        tracing::warn!(
-            scale,
-            output = ?[output.0, output.1],
-            "FSR: the render size is not a whole number of pixels (the title drops the fraction, so the axes scale differently): pick VICTORY_FSR_SCALE so that it is, e.g. 0.75 into 2560x1440"
-        );
-    }
     Ok(())
 }
 
@@ -245,25 +185,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fsr_output_defaults_to_4k_and_takes_the_titles_modes() {
-        assert_eq!(output_from(None).unwrap(), (3840, 2160));
-        assert_eq!(output_from(Some("2560x1440")).unwrap(), (2560, 1440));
-        assert!(output_from(Some("1600x900")).is_err());
-        assert_eq!(render_size((2560, 1440), 2.0 / 3.0), [1706, 960]);
-        assert_eq!(render_size((2560, 1440), 0.5), [1280, 720]);
-        assert_eq!(render_size((2560, 1440), 0.75), [1920, 1080]);
-        assert_eq!(FsrPreset::Quality.render_size(), [2560, 1440]);
-        // Quality into 1440p is 1706.67 wide; 0.75 is whole.
-        assert!(!whole((2560, 1440), 2.0 / 3.0));
-        assert!(whole((2560, 1440), 0.75));
-        assert!(whole((2560, 1440), 0.5));
-        assert!(whole((3840, 2160), 2.0 / 3.0));
-        assert_eq!(scale_from(None).unwrap(), None);
-        assert_eq!(scale_from(Some("0.75")).unwrap(), Some(0.75));
-        assert!(scale_from(Some("0.3")).is_err());
-    }
-
-    #[test]
     fn fsr_presets_leave_the_stock_scanout_and_settings_viewport() {
         let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
             return;
@@ -277,7 +198,7 @@ mod tests {
             let mut image = victory_loader::prepare(&bytes).unwrap();
             let scanout = *field::<5>(&mut image, 0x0247_ad4a).unwrap();
             let settings = *field::<8>(&mut image, 0x0580_48d4).unwrap();
-            prepare_fsr_4k(&mut image, preset, STOCK_OUTPUT, preset.render_scale()).unwrap();
+            prepare_fsr(&mut image, preset, STOCK_OUTPUT).unwrap();
             assert_eq!(*field::<16>(&mut image, SDR_MODE).unwrap(), STOCK_SDR_MODE);
             assert_eq!(*field::<5>(&mut image, 0x0247_ad4a).unwrap(), scanout);
             assert_eq!(*field::<8>(&mut image, 0x0580_48d4).unwrap(), settings);
@@ -289,11 +210,39 @@ mod tests {
                 *field::<4>(&mut image, 0x028e_f69b).unwrap(),
                 u32::from(preset.mode()).to_le_bytes()
             );
-            assert_eq!(preset.render_size(), size);
+            assert_eq!(preset.render_size(STOCK_OUTPUT), size);
             let disp = i32::from_le_bytes(*field::<4>(&mut image, 0x028e_f6b6).unwrap());
             let reference = 0x028e_f6ba_u32.wrapping_add_signed(disp);
             let scale = f32::from_le_bytes(*field::<4>(&mut image, reference).unwrap());
             assert_eq!([3840.0, 2160.0].map(|w| (w * scale) as u32), size);
+        }
+    }
+
+    #[test]
+    fn fsr_below_4k_patches_title_output_and_keeps_the_fsr_preset() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        for (output, render) in [([2560, 1440], [1280, 720]), ([1920, 1080], [960, 540])] {
+            let mut image = victory_loader::prepare(&bytes).unwrap();
+            let preset = FsrPreset::Performance;
+            prepare_fsr(&mut image, preset, output).unwrap();
+
+            assert_eq!(
+                *field::<4>(&mut image, 0x0224_352c).unwrap(),
+                output[0].to_le_bytes()
+            );
+            assert_eq!(
+                *field::<4>(&mut image, 0x0224_3537).unwrap(),
+                output[1].to_le_bytes()
+            );
+            assert_eq!(*field::<2>(&mut image, 0x0247_af2b).unwrap(), [0xeb, 0x01]);
+            assert_eq!(
+                *field::<4>(&mut image, 0x007e_9422).unwrap(),
+                7u32.to_le_bytes()
+            );
+            assert_eq!(preset.render_size(output), render);
         }
     }
 }

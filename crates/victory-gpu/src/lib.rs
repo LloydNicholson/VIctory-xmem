@@ -17,6 +17,8 @@
 
 #[cfg(windows)]
 mod ambient;
+#[cfg(windows)]
+mod bench;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -39,6 +41,8 @@ pub mod external;
 mod faultbook;
 pub(crate) mod fence;
 pub mod frame;
+#[cfg(windows)]
+mod framegen;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod gpuvm;
 #[cfg(windows)]
@@ -59,6 +63,8 @@ mod material_demand;
 #[cfg(windows)]
 mod memory;
 pub mod object;
+#[cfg(windows)]
+mod pillarbox;
 #[cfg(windows)]
 pub mod pipeline;
 #[cfg(windows)]
@@ -83,6 +89,8 @@ pub(crate) mod query;
 pub(crate) mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
+#[cfg(windows)]
+mod pull;
 #[cfg(windows)]
 mod residency;
 pub mod resource;
