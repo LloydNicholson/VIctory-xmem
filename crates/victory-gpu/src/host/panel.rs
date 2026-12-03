@@ -369,13 +369,21 @@ impl MenuKeys {
             *guard = if open {
                 None
             } else {
-                Some(menu::Menu::load(
-                    &std::path::PathBuf::from(
-                        std::env::var_os("VICTORY_MENU_DEFS").unwrap_or_default(),
-                    ),
+                let defs = std::path::PathBuf::from(
+                    std::env::var_os("VICTORY_MENU_DEFS").unwrap_or_default(),
+                );
+                let m = menu::Menu::load(
+                    &defs,
                     &menu_file().unwrap_or_default(),
                     &menu::state_dir().unwrap_or_default(),
-                ))
+                );
+                if m.settings.is_empty() {
+                    tracing::warn!(
+                        defs = %defs.display(),
+                        "menu: no settings to show (run.conf.default not found; run.sh names it in VICTORY_MENU_DEFS)"
+                    );
+                }
+                Some(m)
             };
         } else if let Some(m) = guard.as_mut() {
             let mut edited = true;
@@ -392,7 +400,10 @@ impl MenuKeys {
                 _ => edited = false,
             }
             if edited && pressed & 0b1100 == 0 {
-                if m.settings[m.selected].name == "VICTORY_PANEL" {
+                // An action row has no setting: left, right or reset there
+                // indexed past the settings and ended the game (and every
+                // row is an action row without the settings list).
+                if m.selected_setting().is_some_and(|s| s.name == "VICTORY_PANEL") {
                     set_mode(mode_named(m.effective(m.selected).0));
                 }
                 if let Some(path) = menu_file() {

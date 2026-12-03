@@ -265,6 +265,12 @@ impl Menu {
         self.settings.len() + 2
     }
 
+    /// The setting the selected row is; none on an action row (the rows after
+    /// the settings, and every row of a menu without settings).
+    pub fn selected_setting(&self) -> Option<&Setting> {
+        self.settings.get(self.selected)
+    }
+
     /// The action the selected row is, if it is not a setting.
     pub fn action(&self) -> Option<Action> {
         match self.selected.checked_sub(self.settings.len()) {
@@ -451,6 +457,34 @@ mod tests {
     use super::*;
 
     const DEFS: &str = "# header\n\n# Warm up.\n# More.\nVICTORY_WARM=\n\n# Size.\n# choices: a|b\nVICTORY_OUTPUT=a\nbad name=1\nMUTE=\n";
+
+    /// The action rows (and every row of a menu whose settings list was not
+    /// found) are no setting: the panel asked `settings[selected]` after a
+    /// left, right or reset there and the game ended (2026-12-03).
+    #[test]
+    fn action_rows_are_no_setting_and_take_no_value() {
+        let mut empty = Menu::new(Vec::new(), "");
+        assert_eq!(empty.rows(), 2);
+        assert!(empty.selected_setting().is_none());
+        assert_eq!(empty.action(), Some(Action::Restart));
+        empty.change(1);
+        empty.change(-1);
+        empty.reset();
+        empty.down();
+        assert!(empty.selected_setting().is_none());
+        assert_eq!(empty.action(), Some(Action::Quit));
+
+        let mut m = Menu::new(parse_defs(DEFS), "");
+        let settings = m.settings.len();
+        assert_eq!(m.selected_setting().map(|s| s.name.as_str()), Some("VICTORY_WARM"));
+        for row in settings..m.rows() {
+            m.selected = row;
+            assert!(m.selected_setting().is_none(), "row {row}");
+            m.change(1);
+            m.reset();
+            assert!(m.action().is_some());
+        }
+    }
 
     fn menu(conf: &str) -> Menu {
         Menu::new(parse_defs(DEFS), conf)
