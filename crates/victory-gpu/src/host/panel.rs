@@ -7,7 +7,8 @@
 //! - `F3` held + arrow key: move to the corner in that direction (no wrap-around).
 //! - `F3` held + `+`/`=` or `-` (main row or keypad): one size step up or down
 //!   (one pixel of character width: about 7-12 %, the same on both axes).
-//! - `F3` held + `0`: back to the default scale (`VICTORY_PANEL_SCALE`, else 1).
+//! - `F3` held + `0`: back to the default size (`VICTORY_PANEL_SCALE`, else 1,
+//!   then `VICTORY_PANEL_STEPS` of those steps, e.g. -1 for one smaller).
 //!
 //! `F1` opens a settings menu over the panel's place (`VICTORY_MENU=0` turns
 //! it off): Up/Down select, Left/Right change, Delete clears, `F1` or
@@ -195,10 +196,22 @@ fn base_thirds(height: u32) -> i32 {
     ((f64::from(height) / 900.0 * asked_scale() * 3.0).round() as i32).clamp(3, 18)
 }
 
+/// `VICTORY_PANEL_STEPS`: `F3` +/- steps the default size starts from
+/// (-1: one smaller), -8 to 8.
+fn asked_steps() -> i32 {
+    static ASKED: OnceLock<i32> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_PANEL_STEPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(0, |v| v.clamp(-8, 8))
+    })
+}
+
 /// Default character width in pixels for this output height: six units at
-/// the resolution scale (10 px at 1440p).
+/// the resolution scale (10 px at 1440p), plus `VICTORY_PANEL_STEPS`.
 fn base_advance(height: u32) -> i32 {
-    base_thirds(height) * 2
+    (base_thirds(height) * 2 + asked_steps()).clamp(ADVANCE_MIN, ADVANCE_MAX)
 }
 
 /// Character width in pixels the panel is drawn at: the default plus the

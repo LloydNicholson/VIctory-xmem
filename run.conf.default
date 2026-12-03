@@ -14,6 +14,11 @@
 # choices: full|compact|fps|off
 VICTORY_PANEL=full
 
+# Performance panel size at start, in F3 +/- steps (one pixel of character
+# width each) from its default; F3+0 comes back here.
+# choices: -3|-2|-1|0|1|2|3
+VICTORY_PANEL_STEPS=0
+
 # How much the game logs (stderr and the run log). info: as now; warn: warnings
 # and errors only; error: errors only; off: nothing. Quieter means less work
 # formatting and writing text.
