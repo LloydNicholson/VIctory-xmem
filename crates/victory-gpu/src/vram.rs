@@ -105,6 +105,80 @@ pub(crate) fn small_first() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_SMALL_FIRST"))
 }
 
+/// `VICTORY_SMALL_BACKLOG=1`: while the texture pass has a backlog (a
+/// scene's first minutes: thousands of slots due, black surfaces until the
+/// per-frame upload budget reaches them), a texture getting its first host
+/// copy gets only its first page's levels, as [`small_first`] does for those
+/// let go: a few KiB each, so many more slots show (blurred) a frame. They
+/// grow whole once the backlog has drained; the small copy is shown until
+/// the whole one is filled.
+pub(crate) fn small_backlog() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SMALL_BACKLOG"))
+}
+
+/// Due slots from which a pass is behind, and from which it still is once
+/// behind (apart, so it does not flip every frame). The pass runs for each
+/// view heap, several a frame: the backlog ends only when none found as many
+/// for [`BACKLOG_HOLD_MS`].
+const BACKLOG_ON: usize = 1024;
+const BACKLOG_OFF: usize = 256;
+const BACKLOG_HOLD_MS: u64 = 500;
+
+static BACKLOG: AtomicBool = AtomicBool::new(false);
+/// When a pass last found the backlog's mark of slots due.
+static BACKLOG_HIGH_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Since the start: host copies made small for a backlog.
+pub(crate) static BACKLOG_SMALL: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the texture pass is behind ([`small_backlog`] on).
+pub(crate) fn backlog() -> bool {
+    #[cfg(test)]
+    if let Some(on) = BACKLOG_IN_TEST.get() {
+        return on;
+    }
+    BACKLOG.load(Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own backlog, apart from the other tests' threads.
+    pub(crate) static BACKLOG_IN_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A texture pass found `due` slots due. Returns true when that ends a
+/// backlog: the copies made small for it may grow now.
+pub(crate) fn backlog_due(due: usize) -> bool {
+    if !small_backlog() {
+        return false;
+    }
+    let now = crate::host::now_ms();
+    let (on, high, ended) = backlog_next(
+        BACKLOG.load(Relaxed),
+        BACKLOG_HIGH_MS.load(Relaxed),
+        due,
+        now,
+    );
+    BACKLOG_HIGH_MS.store(high, Relaxed);
+    BACKLOG.store(on, Relaxed);
+    ended
+}
+
+/// The backlog after a pass found `due` slots due at `now`, it being `was`
+/// with its mark last found at `high`: whether it is on, when the mark was
+/// last found, and whether it ended.
+fn backlog_next(was: bool, high: u64, due: usize, now: u64) -> (bool, u64, bool) {
+    if due >= if was { BACKLOG_OFF } else { BACKLOG_ON } {
+        return (true, now, false);
+    }
+    if was && now.saturating_sub(high) >= BACKLOG_HOLD_MS {
+        return (false, high, true);
+    }
+    (was, high, false)
+}
+
 /// Since the start, with `VICTORY_SMALL_FIRST`: host copies let go whose
 /// texture comes back small first, and those whose texture cannot (not
 /// placed, one level, layers). Without the switch nothing is counted: the
@@ -215,6 +289,8 @@ pub(crate) fn line() {
         small_grown,
         small_parked,
         small_held = SMALL_HELD.load(Relaxed),
+        backlog = u8::from(backlog()),
+        backlog_small = BACKLOG_SMALL.load(Relaxed),
         streamed_out,
         refused_passes = refused,
         "vram"
@@ -227,6 +303,21 @@ mod tests {
 
     const M: u64 = 1 << 20;
     const G: u64 = 1 << 30;
+
+    #[test]
+    fn backlog_starts_high_and_ends_after_a_quiet_hold() {
+        // Off until a pass finds the high mark.
+        assert_eq!(backlog_next(false, 0, BACKLOG_ON - 1, 1_000), (false, 0, false));
+        assert_eq!(backlog_next(false, 0, BACKLOG_ON, 1_000), (true, 1_000, false));
+        // Once on, the low mark keeps it on.
+        assert_eq!(backlog_next(true, 1_000, BACKLOG_OFF, 1_100), (true, 1_100, false));
+        // A heap with few slots due does not end it within the hold.
+        assert_eq!(backlog_next(true, 1_100, 3, 1_200), (true, 1_100, false));
+        // Quiet for the whole hold: it ends, once.
+        let end = 1_100 + BACKLOG_HOLD_MS;
+        assert_eq!(backlog_next(true, 1_100, 3, end), (false, 1_100, true));
+        assert_eq!(backlog_next(false, 1_100, 3, end + 1), (false, 1_100, false));
+    }
 
     #[test]
     fn side_value_is_what_vram_plan_compares() {

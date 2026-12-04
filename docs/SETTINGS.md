@@ -65,6 +65,8 @@ Set `VICTORY_GAMERTAG` in `run.conf` to change the local display name returned b
 | `VICTORY_PAGE_ADAPTIVE` | unset | 0, 1 | Adjusts the paging budget using migration time and present intervals |
 | `VICTORY_CLUSTER_GUEST_LOADS` | `0` | 0, 1 | Opt in to grouping up to eight consecutive global loads with a shared, available guard and a proven common directory page |
 | `VICTORY_POOL_MOVE` | unset | 0, 1 | Drains occupied texture blocks under VRAM pressure |
+| `VICTORY_SMALL_FIRST` | unset | 0, 1 | A texture whose copy on the card was let go for room comes back first with only its smallest levels (a few KiB: blurred for a moment instead of black), then grows whole once that upload ran and the card has room |
+| `VICTORY_SMALL_BACKLOG` | unset | 0, 1 | While the texture pass is behind (1024 or more slots due, as in a scene's first minutes), a texture's first copy on the card gets only its smallest levels: many more surfaces show, blurred, each frame instead of the neutral texture. A small copy grows whole once the backlog ends, or 1 s after it was made if the card has room. The `vram` stats line counts them (`backlog_small`) |
 | `VICTORY_HEAP_SPAN_INDEX` | `0` | 0, 1 | Maintain buffer-copy bounds as descriptor slots change. Compare against the default full fold on the same streaming route |
 | `VICTORY_CARD_PULL` | unset | 0, 1 | How title memory on the card is read (details below) |
 | `VICTORY_CARD_PULL_BATCH` | `1` | 0, 1 | Groups GPU readback of title memory up to 16 MiB when one mirror covers the whole group. `0` uses the original 4 MiB copy size |

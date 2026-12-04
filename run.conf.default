@@ -278,6 +278,17 @@ VICTORY_LATE_FENCE=
 # label: Share GPU-written mips
 VICTORY_PLACED_COPIED=
 
+# A texture let go for room comes back with its smallest levels first
+# (blurred for a moment instead of black), then grows whole.
+# label: Let-go textures back blurred first
+VICTORY_SMALL_FIRST=
+
+# While many textures wait for their upload (a scene's first minutes), new
+# ones get their smallest levels first, so surfaces show blurred instead of
+# black; they grow whole once the backlog has drained.
+# label: New textures blurred first while behind
+VICTORY_SMALL_BACKLOG=
+
 # Keep individual GPU-written mips through deferred uploads.
 # label: Keep GPU-written mips
 VICTORY_KEEP_GPU_WRITTEN=

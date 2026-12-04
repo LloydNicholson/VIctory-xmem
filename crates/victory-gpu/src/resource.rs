@@ -1458,9 +1458,13 @@ fn want_level_in(this: This, first: u32, asked: Asked) {
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
-        // What needs every level does not come back small first.
+        // What needs every level does not come back small first; while the
+        // pass is behind, what a slot shows is made small first
+        // ([`crate::vram::small_backlog`]).
         if asked == Asked::Copy {
             r.host.small_first.store(false, Relaxed);
+        } else if crate::vram::backlog() && small_possible(r) {
+            r.host.small_first.store(true, Relaxed);
         }
         return;
     };
@@ -1472,7 +1476,9 @@ fn want_level_in(this: This, first: u32, asked: Asked) {
     let state = host.small_first.load(Relaxed);
     if state != SMALL_NO && asked != Asked::Copy {
         let pass = asked == Asked::Pass;
-        let room = state == SMALL_FILLED && pass && room_lately();
+        // (Not while the pass is behind: the whole copy's upload would
+        // take the budget of slots that show nothing yet.)
+        let room = state == SMALL_FILLED && pass && room_lately() && !crate::vram::backlog();
         match growth(state, pass, room) {
             Growth::Keep => return,
             Growth::Park => {
@@ -1818,6 +1824,9 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             crate::vram::SMALL_FIRST[0].fetch_add(1, Relaxed);
             crate::vram::SMALL_FIRST[1].fetch_add(host.bytes, Relaxed);
             crate::vram::SMALL_HELD.fetch_add(1, Relaxed);
+            if r.host.let_go_ms.load(Relaxed) == 0 {
+                crate::vram::BACKLOG_SMALL.fetch_add(1, Relaxed);
+            }
         }
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
@@ -6114,6 +6123,55 @@ float4 lit() : SV_Target { return 1.0; }
         let copy = host_copy(texture).unwrap();
         assert_eq!(copy.base, small);
         assert_eq!(copy.small_first.load(Relaxed), SMALL_MADE);
+    }
+
+    /// `VICTORY_SMALL_BACKLOG`: a texture first shown while the pass is
+    /// behind gets a copy of its first page's levels; the pass does not grow
+    /// it while the backlog lasts, and what needs every level grows it.
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_first_shown_in_a_backlog_is_small_until_it_ends() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if crate::host::host().is_none() {
+            return;
+        }
+        let (lease, _) = let_go_to_come_back_small();
+        let texture = lease.this();
+        let r = resource(texture);
+        // Never let go: only the backlog makes it small.
+        r.host.small_first.store(false, Relaxed);
+        r.host.let_go_ms.store(0, Relaxed);
+        let backlog = |on| crate::vram::BACKLOG_IN_TEST.set(Some(on));
+        backlog(true);
+        want_level_shown(texture, 0, Asked::Slot);
+        let small = host_copy(texture).unwrap();
+        assert_eq!(small.base, small_level(&r.desc));
+        assert_eq!(small.small_first.load(Relaxed), SMALL_MADE);
+        // Filled, visited by the pass, still behind: kept small.
+        small_filled(&small, r.data() as u64);
+        want_level_shown(texture, 0, Asked::Pass);
+        assert_eq!(host_copy(texture).unwrap().serial, small.serial);
+        // A copy into it needs it whole, backlog or not.
+        want_level_shown(texture, 0, Asked::Copy);
+        assert_eq!(host_copy(texture).unwrap().base, 0);
+        backlog(false);
+        grow_parked();
+    }
+
+    /// Without a backlog a texture's first copy is whole, as before.
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_first_shown_without_a_backlog_is_whole() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if crate::host::host().is_none() {
+            return;
+        }
+        let (lease, _) = let_go_to_come_back_small();
+        let texture = lease.this();
+        resource(texture).host.small_first.store(false, Relaxed);
+        crate::vram::BACKLOG_IN_TEST.set(Some(false));
+        want_level_shown(texture, 0, Asked::Slot);
+        assert_eq!(host_copy(texture).unwrap().base, 0);
     }
 
     /// Slice 2b: a copy parked for room does not keep itself: once nothing
