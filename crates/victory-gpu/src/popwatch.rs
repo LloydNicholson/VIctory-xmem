@@ -76,6 +76,7 @@ struct Job {
     phase: usize,
     /// `crate::list::totals` when the frame was presented.
     counts: [u64; 3],
+    copies: [u64; 6],
 }
 
 /// Read-back buffers not in use.
@@ -169,7 +170,7 @@ pub(crate) fn take(
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
 ) -> Option<Taken> {
-    if !on() || WAITING.load(Relaxed) > 8 {
+    if !on() || WAITING.load(Relaxed) > 24 {
         return None;
     }
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -221,6 +222,7 @@ pub(crate) fn sent(taken: Taken, flown: u64, frame: u64) {
         causes: crate::descriptor::host::pop_causes(),
         phase: usize::from(false) + 2 * usize::from(false),
         counts: crate::list::totals(),
+        copies: crate::draw::COPY_EVENTS.each_ref().map(|c| c.load(Relaxed)),
     };
     let _ = to.send(job);
 }
@@ -243,6 +245,8 @@ struct Picture {
     causes: [u64; 4],
     phase: usize,
     counts: [u64; 3],
+    /// [`crate::draw::COPY_EVENTS`] when the frame was presented.
+    copies: [u64; 6],
     rgb: Vec<u8>,
     half: Vec<[i16; 3]>,
     /// Per block: how much it differs from the frame before.
@@ -342,8 +346,31 @@ fn save(p: &mut Picture) {
     }
     p.saved = true;
     if let Some(folder) = folder() {
-        let png = crate::capture::png(WIDE as u32, HIGH as u32, &p.rgb);
-        let _ = std::fs::write(folder.join(format!("{:07}-f{}.png", p.ms, p.frame)), png);
+        // PNG encoding is the slow part: a few threads do it, so the watch
+        // keeps up with every frame (it drops frames when 24 wait).
+        static ENCODE: OnceLock<Mutex<mpsc::Sender<(PathBuf, Vec<u8>)>>> = OnceLock::new();
+        let to = ENCODE.get_or_init(|| {
+            let (to, from) = mpsc::channel::<(PathBuf, Vec<u8>)>();
+            let from = std::sync::Arc::new(Mutex::new(from));
+            for n in 0..4 {
+                let from = from.clone();
+                let _ = std::thread::Builder::new().name(format!("pop png {n}")).spawn(move || {
+                    loop {
+                        let next = from.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok((path, rgb)) = next else { break };
+                        let png = crate::capture::png(WIDE as u32, HIGH as u32, &rgb);
+                        let _ = std::fs::write(path, png);
+                        WAITING.fetch_sub(1, Relaxed);
+                    }
+                });
+            }
+            Mutex::new(to)
+        });
+        WAITING.fetch_add(1, Relaxed);
+        let path = folder.join(format!("{:07}-f{}.png", p.ms, p.frame));
+        if to.lock().unwrap_or_else(|e| e.into_inner()).send((path, p.rgb.clone())).is_err() {
+            WAITING.fetch_sub(1, Relaxed);
+        }
     }
 }
 
@@ -395,8 +422,8 @@ fn watch(from: &mpsc::Receiver<Job>) {
             .back()
             .map(|p| differ(&p.rgb, &rgb))
             .unwrap_or_default();
-        let (frame, ms, causes, phase, counts) =
-            (job.frame, job.ms, job.causes, job.phase, job.counts);
+        let (frame, ms, causes, phase, counts, copies) =
+            (job.frame, job.ms, job.causes, job.phase, job.counts, job.copies);
         let half = half(&rgb);
         // With every frame saved, what the title recorded between this
         // present and the one before, to set beside the pictures (a frame
@@ -410,12 +437,23 @@ fn watch(from: &mpsc::Receiver<Job>) {
                 .map(|(a, b)| a.saturating_sub(*b))
                 .collect();
             let changed = changed.iter().filter(|&&c| c > CHANGED).count();
+            let c: Vec<u64> = copies
+                .iter()
+                .zip(&p.copies)
+                .map(|(a, b)| a.saturating_sub(*b))
+                .collect();
             tracing::info!(
-                "pop watch frame {frame} at {:.3} s: {} draws, {} dispatches, {} indirect executions since the frame before; {changed} blocks of 16x16 changed",
+                "pop watch frame {frame} at {:.3} s: {} draws, {} dispatches, {} indirect executions since the frame before; {changed} blocks of 16x16 changed; copies: written_under={} uploaded_again={} changed={} told={} blank={} uploads={}",
                 ms as f64 / 1e3,
                 d[0],
                 d[1],
-                d[2]
+                d[2],
+                c[0],
+                c[1],
+                c[2],
+                c[3],
+                c[4],
+                c[5]
             );
         }
         last.push_back(Picture {
@@ -424,6 +462,7 @@ fn watch(from: &mpsc::Receiver<Job>) {
             causes,
             phase,
             counts,
+            copies,
             rgb,
             half,
             changed,

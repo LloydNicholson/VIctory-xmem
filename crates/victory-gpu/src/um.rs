@@ -1698,6 +1698,31 @@ fn mirrored(chunk: usize) -> Option<(ID3D12Heap, ID3D12Resource, u64)> {
     Some((heap, buffer, gpu))
 }
 
+/// The mirror heap over title memory at `start..start + len` and the
+/// offset of `start` in it (in-place textures).
+pub(crate) fn heap_at(start: u64, len: u64) -> Option<(ID3D12Heap, u64)> {
+    if cpu_ask(start, len, "texture in place") || REFUSED.load(Ordering::Acquire) || !covers(start, len) {
+        return None;
+    }
+    let chunk = (start as usize - SPACE.0) / STRIDE;
+    let base = SPACE.0 + chunk * STRIDE;
+    if start + len > (base + CHUNK.min(SPACE.1 - base)) as u64 {
+        return None;
+    }
+    let (heap, _, _) = mirrored(chunk)?;
+    Some((heap, start - base as u64))
+}
+
+/// A Vulkan entry point of the loader the title's device runs on.
+pub(crate) fn vulkan_symbol<T: Copy>(name: &std::ffi::CStr) -> Option<T> {
+    // SAFETY: loading a system library by name.
+    let library = unsafe { LoadLibraryA(c"vulkan-1.dll".as_ptr().cast()) };
+    if library.is_null() {
+        return None;
+    }
+    symbol(library, name)
+}
+
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if cpu_ask(start, len, "placed buffer") {
         return None;

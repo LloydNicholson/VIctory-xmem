@@ -23,6 +23,17 @@ pub(crate) static MARKS: Marks = Marks {
     chunks: AtomicPtr::new(std::ptr::null_mut()),
 };
 
+/// Per slot of the marked heap, what last marked it, until a round tells it
+/// ([`sources`]): 0 the title's patched stores, [`BY_CALL`] our calls,
+/// [`BY_COPY`] the title's copies. (Apart from [`Marks`], whose layout the
+/// stores read.)
+static SOURCES: AtomicPtr<AtomicU8> = AtomicPtr::new(std::ptr::null_mut());
+pub(crate) const BY_CALL: u8 = 2;
+/// Census only (`VICTORY_ZERO_CENSUS`): per slot of the marked heap, when our
+/// calls or the title's copies last wrote it (census microseconds).
+static WRITTEN: AtomicPtr<AtomicU64> = AtomicPtr::new(std::ptr::null_mut());
+pub(crate) const BY_COPY: u8 = 3;
+
 /// Slots a byte of the map of chunks stands for (4 KiB of records).
 const CHUNK: usize = 128;
 
@@ -55,6 +66,8 @@ struct Adopted {
     count: usize,
     slots: &'static [AtomicU8],
     chunks: &'static [AtomicU8],
+    sources: &'static [AtomicU8],
+    written: Option<&'static [AtomicU64]>,
     writers: &'static [AtomicUsize],
     spans: std::sync::Mutex<std::collections::BTreeMap<u32, u32>>,
 }
@@ -84,6 +97,13 @@ fn adopt_now(start: u64, count: u32) -> bool {
     // goes; a few MB at most.)
     let slots = leak(count);
     let chunks = leak(count.div_ceil(CHUNK));
+    let sources = leak(count);
+    SOURCES.store(sources.as_ptr().cast_mut(), Release);
+    let written: Option<&'static [AtomicU64]> = victory_shader::emit::pixel_trace::census()
+        .then(|| &*Box::leak((0..count).map(|_| AtomicU64::new(0)).collect()));
+    if let Some(w) = written {
+        WRITTEN.store(w.as_ptr().cast_mut(), Release);
+    }
     let writers: &'static [AtomicUsize] = Box::leak(
         (0..(count * 32).div_ceil(1 << 16))
             .map(|_| AtomicUsize::new(0))
@@ -99,6 +119,8 @@ fn adopt_now(start: u64, count: u32) -> bool {
         count,
         slots,
         chunks,
+        sources,
+        written,
         writers,
         spans: Default::default(),
     });
@@ -123,6 +145,28 @@ pub(crate) fn let_go(start: u64) {
             "renderer port 2: the marked view heap went"
         );
     }
+}
+
+/// What last marked each slot of the heap at `start`, if it is the marked
+/// one ([`SOURCES`]).
+pub(crate) fn sources(start: u64) -> Option<&'static [AtomicU8]> {
+    ADOPTED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|a| a.start == start)
+        .map(|a| a.sources)
+}
+
+/// When our calls or the title's copies last wrote each slot of the heap at
+/// `start` (census only).
+pub(crate) fn written(start: u64) -> Option<&'static [AtomicU64]> {
+    ADOPTED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|a| a.start == start)
+        .and_then(|a| a.written)
 }
 
 /// Whether the heap at `start` is the one whose slots are marked.
@@ -151,6 +195,14 @@ pub(crate) fn mark(handle: u64) -> bool {
     unsafe {
         let chunk = &*MARKS.chunks.load(Relaxed).add(slot / CHUNK);
         (*MARKS.slots.load(Relaxed).add(slot)).store(1, Release);
+        let sources = SOURCES.load(Relaxed);
+        if !sources.is_null() {
+            (*sources.add(slot)).store(BY_CALL, Relaxed);
+        }
+        let written = WRITTEN.load(Relaxed);
+        if !written.is_null() {
+            (*written.add(slot)).store(crate::pixel_trace::us(), Relaxed);
+        }
         if chunk.load(Relaxed) == 0 {
             chunk.store(1, Release);
         }
@@ -288,6 +340,7 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
     let out = unsafe { real(to, from, n) };
     let marked = mark_range(to as u64, n as u64);
     if marked != 0 {
+        tell_copied(to as u64, n as u64);
         COPIES[0].fetch_add(1, Relaxed);
         COPIES[1].fetch_add(marked, Relaxed);
     }
@@ -320,10 +373,29 @@ unsafe extern "system-unwind" fn title_copy(to: *mut u8, from: *const u8, n: usi
     let out = unsafe { real(to, from, n) };
     let marked = mark_range(to as u64, n as u64);
     if marked > 0 {
+        tell_copied(to as u64, n as u64);
         TITLE_COPIES[0].fetch_add(1, Relaxed);
         TITLE_COPIES[1].fetch_add(marked, Relaxed);
     }
     out
+}
+
+/// Each whole record of the marked heap in `[to, to + n)`, just copied by
+/// the title, looked at now ([`crate::records::copied_now`]).
+#[inline]
+fn tell_copied(to: u64, n: u64) {
+    if !crate::records::told_at_copy() {
+        return;
+    }
+    let (start, len) = (MARKS.start.load(Relaxed), MARKS.len.load(Acquire));
+    let (lo, hi) = (to.max(start), to.saturating_add(n).min(start + len));
+    if lo >= hi {
+        return;
+    }
+    let (first, end) = ((lo - start).div_ceil(32), (hi - start) / 32);
+    for slot in first..end {
+        crate::records::copied_now(start + slot * 32, 37);
+    }
 }
 
 /// Marks every slot of the marked heap with a byte in `[to, to + n)`: how many.
@@ -345,6 +417,15 @@ pub(crate) fn mark_range(to: u64, n: u64) -> u64 {
     let end = ((hi - start).div_ceil(32) as usize).min(a.count);
     if first >= end {
         return 0;
+    }
+    for source in &a.sources[first..end] {
+        source.store(BY_COPY, Relaxed);
+    }
+    if let Some(written) = a.written {
+        let now = crate::pixel_trace::us();
+        for at in &written[first..end] {
+            at.store(now, Relaxed);
+        }
     }
     if end - first >= CHUNK {
         let (mut lo, mut hi) = (first as u32, end as u32);

@@ -54,7 +54,62 @@ pub(crate) fn listed(n: u64) -> bool {
     let asked = asked != u64::MAX && [3, 6].contains(&n.wrapping_sub(asked));
     named
         || asked
+        || held_f9(n)
         || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+}
+
+/// `VICTORY_DUMP_KINDS=1280x720f27,1920x1080f24,...`: only targets of these
+/// sizes and formats are saved (none set: all).
+fn kind_wanted(width: u64, height: u32, format: i32) -> bool {
+    static KINDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let kinds = KINDS.get_or_init(|| {
+        std::env::var("VICTORY_DUMP_KINDS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty())
+            .collect()
+    });
+    // Tiny targets (luminance, exposure) always: their texels are logged.
+    kinds.is_empty() || width * u64::from(height) <= 16 || kinds.contains(&format!("{width}x{height}f{format}"))
+}
+
+/// `VICTORY_DUMP_SECONDS=<from>-<to>`: every frame presented in that window
+/// (seconds since the start) is listed (once a frame is, it stays so, as its
+/// targets are noted before it is presented). No key: the title reads the
+/// keyboard too.
+fn held_f9(n: u64) -> bool {
+    static WINDOW: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    static HELD: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    // Also while a file named `on` is in the capture folder (someone
+    // watching the game starts and stops the dump).
+    let Some((from, to)) = *WINDOW.get_or_init(|| {
+        let v = std::env::var("VICTORY_DUMP_SECONDS").ok()?;
+        let (a, b) = v.trim().split_once('-')?;
+        Some((a.parse::<u64>().ok()? * 1000, b.parse::<u64>().ok()? * 1000))
+    }) else {
+        return false;
+    };
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if held.contains(&n) {
+        return true;
+    }
+    let now = crate::host::now_ms();
+    // The file is looked for at most every 200 ms (this is asked for every
+    // target and draw, of more than one frame number).
+    static LOOKED: std::sync::Mutex<(u64, bool)> = std::sync::Mutex::new((0, false));
+    let file_on = {
+        let mut looked = LOOKED.lock().unwrap_or_else(|e| e.into_inner());
+        if now >= looked.0 {
+            *looked = (now + 200, folder().is_some_and(|f| f.join("on").exists()));
+        }
+        looked.1
+    };
+    if (from..to).contains(&now) || file_on {
+        held.push(n);
+        return true;
+    }
+    false
 }
 
 /// The frame that found the `go` file ([`listed`]).
@@ -97,6 +152,9 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
             }
             ring.push_back(format!("frame {frame} list {list:#x} {what}"));
         }
+        return;
+    }
+    if dump_light() {
         return;
     }
     let Some(folder) = folder() else {
@@ -396,6 +454,54 @@ pub(crate) fn save_read_back(
 static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// `VICTORY_DUMP_LIGHT=1`: no ops file, no stats, no PNG; each target is
+/// written as one line of an 80x45 grid of block means (r+g+b, raw values)
+/// to `grids-<frame>.txt`, cheap enough to dump every frame.
+pub(crate) fn dump_light() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_DUMP_LIGHT"))
+}
+
+fn grid_line(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option<String> {
+    let (n, value): (usize, fn(&[u8]) -> f32) = match format {
+        27..=32 => (4, |b| f32::from(b[0]) + f32::from(b[1]) + f32::from(b[2])),
+        23..=25 => (4, |b| {
+            let v = u32::from_le_bytes(b[..4].try_into().unwrap_or([0; 4]));
+            ((v & 0x3ff) + (v >> 10 & 0x3ff) + (v >> 20 & 0x3ff)) as f32
+        }),
+        26 => (4, |b| {
+            let v = u32::from_le_bytes(b[..4].try_into().unwrap_or([0; 4]));
+            small_float(v & 0x7ff, 6) + small_float(v >> 11 & 0x7ff, 6) + small_float(v >> 22, 5)
+        }),
+        9..=10 => (8, |b| {
+            (0..3).map(|i| half(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]))).sum()
+        }),
+        _ => return None,
+    };
+    let (gw, gh) = (80usize, 45usize);
+    let (bw, bh) = ((w / gw).max(1), (h / gh).max(1));
+    let mut out = String::with_capacity(gw * gh * 8);
+    for gy in 0..gh {
+        for gx in 0..gw {
+            let mut sum = 0f64;
+            let mut count = 0u32;
+            // Every second texel each way: plenty for a block mean.
+            for y in (gy * bh..((gy + 1) * bh).min(h)).step_by(2) {
+                for x in (gx * bw..((gx + 1) * bw).min(w)).step_by(2) {
+                    let v = value(&rows[y * pitch + x * n..][..n]);
+                    if v.is_finite() {
+                        sum += f64::from(v);
+                    }
+                    count += 1;
+                }
+            }
+            use std::fmt::Write;
+            let _ = write!(out, " {:.4e}", sum / f64::from(count.max(1)));
+        }
+    }
+    Some(out)
+}
+
 fn dump_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| folder().is_some() && crate::switch::on("VICTORY_DUMP_TARGETS"))
@@ -426,6 +532,9 @@ pub(crate) fn dump_targets(frame: u64) {
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
         if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+            continue;
+        }
+        if !kind_wanted(d.Width, d.Height, d.Format.0) {
             continue;
         }
         // Every submission has run; the dump's list moves it there and back.
@@ -938,6 +1047,22 @@ fn dump_one(
                 (v.len(), v.into_iter().take(12).collect::<Vec<_>>())
             };
             tracing::info!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "24-bit depth plane values (value, texels)");
+        }
+        if dump_light() {
+            if let Some(line) = grid_line(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows)
+                && let Some(folder) = folder()
+            {
+                use std::io::Write;
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(folder.join(format!("grids-{frame}.txt")))
+                {
+                    let _ = writeln!(file, "{i} {resource:?} {}x{}f{}{line}", d.Width, d.Height, d.Format.0);
+                }
+            }
+            buffer.Unmap(0, None);
+            return;
         }
         tracing::info!(frame, i, ?resource, width = d.Width, height = d.Height, "target");
         if let Some(rgba) = to_rgba(

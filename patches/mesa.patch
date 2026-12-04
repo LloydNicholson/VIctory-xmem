@@ -159,6 +159,50 @@ index dcc1717..d1d3947 100644
     vk_rmv_log_cpu_map(&device->vk, radv_buffer_get_va(mem->bo), true);
     if (mem->vk.host_ptr == NULL)
        device->ws->buffer_unmap(device->ws, mem->bo, (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT));
+diff --git a/src/amd/vulkan/radv_image.c b/src/amd/vulkan/radv_image.c
+index 91eaeec..a2a713a 100644
+--- a/src/amd/vulkan/radv_image.c
++++ b/src/amd/vulkan/radv_image.c
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include "radv_image.h"
++#include "radv_um.h"
+ #include "tools/radv_debug.h"
+ #include "tools/radv_rmv.h"
+ #include "util/u_atomic.h"
+@@ -1118,6 +1119,21 @@ radv_image_init_first_mip_pipe_misaligned(const struct radv_device *device, stru
+    }
+ }
+ 
++static void
++radv_um_force_swizzle(const struct radv_physical_device *pdev, const struct radv_image *image,
++                      struct radeon_surf *surf)
++{
++   const uint64_t force =
++      image->vk.create_flags & (VK_IMAGE_CREATE_FORCE_4KB_2D_BIT_RADV | VK_IMAGE_CREATE_FORCE_64KB_2D_BIT_RADV);
++   if (!force || pdev->info.gfx_level < GFX12)
++      return;
++   /* SHAREABLE: no pipe/bank XOR (use_tile_swizzle in ac_surface.c). */
++   surf->flags |= RADEON_SURF_FORCE_SWIZZLE_MODE | RADEON_SURF_DISABLE_DCC | RADEON_SURF_NO_HTILE |
++                  RADEON_SURF_NO_FMASK | RADEON_SURF_SHAREABLE;
++   surf->u.gfx9.swizzle_mode =
++      (force & VK_IMAGE_CREATE_FORCE_64KB_2D_BIT_RADV) ? RADV_UM_ADDR3_64KB_2D : RADV_UM_ADDR3_4KB_2D;
++}
++
+ VkResult
+ radv_image_create_layout(struct radv_device *device, struct radv_image_create_info create_info,
+                          const struct VkImageDrmFormatModifierExplicitCreateInfoEXT *mod_info,
+@@ -1190,6 +1206,9 @@ radv_image_create_layout(struct radv_device *device, struct radv_image_create_in
+          image->planes[plane].surface.u.gfx9.swizzle_mode = image->planes[0].surface.u.gfx9.swizzle_mode;
+       }
+ 
++      /* After radv_image_reset_layout, which clears the plane. */
++      radv_um_force_swizzle(pdev, image, &image->planes[plane].surface);
++
+       radv_surface_init(pdev, &info, &image->planes[plane].surface);
+ 
+       if (plane == 0) {
 diff --git a/src/amd/vulkan/radv_radeon_winsys.h b/src/amd/vulkan/radv_radeon_winsys.h
 index e200bcb..f50274d 100644
 --- a/src/amd/vulkan/radv_radeon_winsys.h
@@ -209,10 +253,10 @@ index a47775a..cfd6520 100644
           .primitive_id = nir->info.stage == MESA_SHADER_FRAGMENT,
 diff --git a/src/amd/vulkan/radv_um.h b/src/amd/vulkan/radv_um.h
 new file mode 100644
-index 0000000..ec14814
+index 0000000..fe714e6
 --- /dev/null
 +++ b/src/amd/vulkan/radv_um.h
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,39 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + */
@@ -240,6 +284,16 @@ index 0000000..ec14814
 +   VkDeviceSize size;
 +   uint32_t protection;
 +} VkMemoryAliasInfoRADV;
++
++/* vkCreateImage flags (bits 29, 30: unused by Vulkan): force the GFX12
++ * swizzle mode the console's GFX10.3 SW_4KB_D / SW_64KB_D match for 64- and
++ * 128-bit elements, with no compression and no tile swizzle, so an image
++ * bound to title memory reads the title's bytes where they lie. */
++#define VK_IMAGE_CREATE_FORCE_4KB_2D_BIT_RADV 0x20000000u
++#define VK_IMAGE_CREATE_FORCE_64KB_2D_BIT_RADV 0x40000000u
++/* Addr3SwizzleMode values (addrlib/inc/addrtypes.h). */
++#define RADV_UM_ADDR3_4KB_2D 2
++#define RADV_UM_ADDR3_64KB_2D 3
 +
 +#endif
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c

@@ -144,6 +144,13 @@ fn mirror(handle: u64) {
     // Renderer port #2: its record is looked at again with the title's own.
     let marked = crate::port_descriptors::mark(handle);
     if marked {
+        // Its slot made ready now, not at the next round: lists already
+        // sent may read the record before then (census u14).
+        if crate::records::told_at_copy() {
+            crate::records::copied_now(handle, 40);
+        } else if crate::records::stand_at_call_on() {
+            crate::records::stand_at_call(handle);
+        }
         return;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -177,13 +184,55 @@ fn mirror(handle: u64) {
     }
 }
 
+/// A whole view record the title copied to `handle` in its marked heap,
+/// whose slot was not ready ([`crate::records::copied_now`]): told now.
+pub(crate) fn told_at_copy(handle: u64, how: u8) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&(_, _, at)) = heaps
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&handle))
+    else {
+        return;
+    };
+    // SAFETY: as in `mirror`.
+    let heap = unsafe { &*(at as *const Heap) };
+    if heap.desc.kind != VIEWS_KIND || heap.canon {
+        return;
+    }
+    if let Some(index) = heap.index(handle) {
+        crate::records::told_copied(heap, index, handle, how);
+    }
+}
+
+/// A record our call wrote at `handle` over a view, whose slot shows nothing
+/// yet ([`crate::records::stand_at_call`]).
+pub(crate) fn stand_at_call(handle: u64) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&(_, _, at)) = heaps
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&handle))
+    else {
+        return;
+    };
+    // SAFETY: as in `mirror`.
+    let heap = unsafe { &*(at as *const Heap) };
+    if heap.desc.kind != VIEWS_KIND || heap.canon {
+        return;
+    }
+    if let Some(index) = heap.index(handle) {
+        crate::records::stood_at_call(heap, index, handle);
+    }
+}
+
 /// How long that thread waits for a submission before it makes a round of its
 /// own. The title
 /// copies its records while it records, and the first submission of a frame
 /// found all of them: 8 ms waited for (run cpu-2). A round made meanwhile
 /// leaves it those written since.
+/// 0.5 ms since runs u11-u21 (zero census): with 4 ms, records written after a
+/// list was sent were told a frame after the card read them.
 #[cfg(windows)]
-const SYNC_EARLY: std::time::Duration = std::time::Duration::from_millis(4);
+const SYNC_EARLY: std::time::Duration = std::time::Duration::from_micros(500);
 
 /// The thread's work: rounds asked for, rounds done.
 #[cfg(windows)]
@@ -208,7 +257,10 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 struct Over;
                 impl Drop for Over {
                     fn drop(&mut self) {
-                        SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+                        let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                        rounds.1 += 1;
+                        ROUNDS_DONE.store(rounds.1, std::sync::atomic::Ordering::Relaxed);
+                        drop(rounds);
                         SYNC_ROUNDS.1.notify_all();
                     }
                 }
@@ -223,7 +275,18 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                             asked = r.0 != r.1;
                             continue;
                         }
-                        let every = SYNC_EARLY;
+                        // Census u10: black slots told a frame after the card read
+                        // them. The thread waits 0.5 ms before a round of its own
+                        // (runs u11-u21); `VICTORY_SYNC_EARLY_US` sets it.
+                        static EVERY: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+                        let every = *EVERY.get_or_init(|| {
+                            let every = std::env::var("VICTORY_SYNC_EARLY_US")
+                                .ok()
+                                .and_then(|v| v.trim().parse::<u64>().ok())
+                                .map_or(SYNC_EARLY, std::time::Duration::from_micros);
+                            tracing::info!(us = every.as_micros() as u64, "heaps' records: a round of the thread's own after (VICTORY_SYNC_EARLY_US)");
+                            every
+                        });
                         let (back, over) = SYNC_ROUNDS
                             .1
                             .wait_timeout(r, every)
@@ -311,6 +374,15 @@ pub(crate) fn round_after_now() -> u64 {
     }
     round
 }
+
+/// Rounds of the heaps' records done so far (diagnostics: the census clock).
+#[cfg(windows)]
+pub(crate) fn rounds_done() -> u64 {
+    ROUNDS_DONE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+static ROUNDS_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Renderer port #7: the number of the first round that begins after this
 /// call, not asked for ([`begin_sync_heaps_after`] asks for it if nobody did).

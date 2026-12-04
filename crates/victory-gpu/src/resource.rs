@@ -2958,6 +2958,9 @@ pub(crate) fn in_existing_heap(
     let (this, first) = match v {
         View::Placed(false, d, v) if d[0] != BUFFER => {
             let address = u64::from(v[10]) | u64::from(v[11]) << 32;
+            if crate::tex_in_place::known(address, &d) {
+                return None;
+            }
             placed = texture_at(address, &d)?;
             (placed.this(), first_mip(&v))
         }
@@ -3744,6 +3747,10 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
         .map(|held| (held.first, held.hash))
 }
 
+/// Host copies asked for textures sampled in place (must stay 0).
+#[cfg(windows)]
+pub(crate) static IN_PLACE_COPIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
@@ -3765,6 +3772,13 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
         return None;
+    }
+    if crate::tex_in_place::known(address, desc) {
+        IN_PLACE_COPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            tracing::warn!(target: "victory_gpu::tex_in_place", address = format_args!("{address:#x}"), "host copy asked for an in-place texture");
+        }
     }
     let mut out = std::ptr::null();
     if address == 0 {

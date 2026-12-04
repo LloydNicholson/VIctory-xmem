@@ -3803,6 +3803,7 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
+            crate::pixel_trace::landed(last);
             if let Some(at) = landed_at {
                 crate::framegen::landed(last, at);
             }
@@ -3919,7 +3920,17 @@ impl Host {
         };
         LATE_SENT[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
-        if sizes {
+        // Diagnostics (census u11: black slots read by the card a frame
+        // before the title's write of them was seen): `VICTORY_SETTLE_EACH=1`
+        // waits for every submission sent ahead, so the card never runs
+        // behind the title.
+        static SETTLE_EACH: OnceLock<bool> = OnceLock::new();
+        let each = *SETTLE_EACH.get_or_init(|| {
+            let on = crate::switch::on("VICTORY_SETTLE_EACH");
+            tracing::info!(on, "flights: every submission sent ahead waited for (VICTORY_SETTLE_EACH)");
+            on
+        });
+        if sizes || each {
             self.settle(WHY_READ);
         } else if most {
             // Until there are fewer, not until there are none.
@@ -4067,7 +4078,17 @@ impl Host {
         // command lists that index those slots are submitted.
         // Renderer port #7 (from renderer patch #4): the round asked for when
         // the title submitted it, if that is known (`crate::port_journal`).
+        // Diagnostics (census u6, black slots told a frame late):
+        // `VICTORY_ROUND_AT_PREP=1` waits for a round begun now, at the
+        // preparing, not one begun after the title's submit.
+        static AT_PREP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let at_prep = *AT_PREP.get_or_init(|| {
+            let on = crate::switch::on("VICTORY_ROUND_AT_PREP");
+            tracing::info!(on, "heaps' records: a round begun at the preparing (VICTORY_ROUND_AT_PREP)");
+            on
+        });
         let heaps_synced = match crate::port_journal::needed() {
+            _ if at_prep => crate::descriptor::begin_sync_heaps(),
             0 => crate::descriptor::begin_sync_heaps(),
             mark => crate::descriptor::begin_sync_heaps_after(mark),
         };
@@ -4190,6 +4211,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(split::HEAPS);
         let prepared = crate::clock::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        crate::pixel_trace::submitted(runs, this_submission);
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
@@ -4301,6 +4324,7 @@ impl Host {
         });
         placed_landed(this_submission);
         FINISHED.store(this_submission, Ordering::Release);
+        crate::pixel_trace::landed(this_submission);
         if crate::framegen::direct() {
             crate::framegen::landed(this_submission, std::time::Instant::now());
         }

@@ -441,6 +441,7 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());
+        crate::pixel_trace::drain(frame);
         if crate::capture::listed(frame) {
             before_sync();
             crate::capture::dump_targets(frame);

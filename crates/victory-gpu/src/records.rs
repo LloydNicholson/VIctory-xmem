@@ -46,7 +46,7 @@ pub(crate) struct Canon {
 unsafe impl Send for Canon {}
 unsafe impl Sync for Canon {}
 
-static STATS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
+static STATS: [AtomicU64; 34] = [const { AtomicU64::new(0) }; 34];
 static STEP: AtomicU32 = AtomicU32::new(1);
 static REST: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -74,6 +74,26 @@ pub(crate) const UNPLANNED: usize = 17;
 pub(crate) const APART: usize = 20;
 const UNMADE: usize = 21;
 const UNPLACED: usize = 22;
+const TOLD_MADE: usize = 23;
+const CREATED_STOOD: usize = 24;
+const CREATED_MADE: usize = 25;
+/// Whole view records the title copied whose slot was not ready: told at once.
+const AT_COPY: usize = 26;
+/// Of them, textures given their host copy there.
+const AT_COPY_MADE: usize = 27;
+/// Records our own calls wrote whose slot was not ready: told at once.
+const AT_CALL: usize = 28;
+/// Of those not ready, left to the next round: over the frame's budget, or
+/// the card short of room.
+const AT_LEFT: usize = 29;
+/// Records our calls wrote over a view, whose new slot the old view stood
+/// in for at once; and those it could not ([`stood_at_call`]).
+const CALL_STOOD: usize = 30;
+const CALL_NOT_STOOD: usize = 31;
+/// [`stand_at_call`]: records looked at, and nanoseconds spent on those
+/// whose slot was not ready (the rest cost three loads each).
+const CALL_LOOKED: usize = 32;
+const CALL_NS: usize = 33;
 
 pub(crate) fn count(what: usize, n: u64) {
     STATS[what].fetch_add(n, Relaxed);
@@ -548,11 +568,64 @@ impl Canon {
             slot
         };
         STATS[MADE].fetch_add(1, Relaxed);
-        let _ = view;
         if now {
             self.host.mirror(slot, self.handle(slot), true);
+        } else {
+            self.ready_at_creation(slot, view);
         }
         slot
+    }
+
+    /// A texture view's new slot, made ready as the view is created: the
+    /// title may copy its record into a heap that work already sent reads
+    /// (as the console allows: a record there is whole once written), and
+    /// that work read the slot as zeros until a round told it (census u4 to
+    /// u7: black for a frame, told a frame late). A slot that showed an
+    /// earlier view of the same placed texture stands in for it; a view of a
+    /// texture object with a host copy is made at once. Nothing gets a host
+    /// copy here. Off with `VICTORY_READY_AT_CREATION=0`.
+    fn ready_at_creation(&self, slot: u32, view: &View) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            let on = std::env::var("VICTORY_READY_AT_CREATION").map_or(true, |v| v.trim() != "0");
+            tracing::info!(
+                on,
+                "records: texture view slots made ready at the view's creation (VICTORY_READY_AT_CREATION)"
+            );
+            on
+        });
+        if !on {
+            return;
+        }
+        match view {
+            View::Placed(false, resource, desc) if resource[0] != 1 => {
+                let id = {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    (resource[0], &resource[2..13], &desc[10..12]).hash(&mut h);
+                    h.finish()
+                };
+                static LAST: OnceLock<Mutex<HashMap<u64, u32>>> = OnceLock::new();
+                let before = LAST
+                    .get_or_init(Default::default)
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, slot);
+                if let Some(before) = before
+                    && before != slot
+                    && self.host.stand_in(slot, before)
+                {
+                    STATS[CREATED_STOOD].fetch_add(1, Relaxed);
+                    crate::descriptor::host::note_slot(slot, 36);
+                }
+            }
+            View::Shader(r, _) if !crate::resource::host_waits(*r as crate::object::This) => {
+                self.host.mirror(slot, self.handle(slot), false);
+                STATS[CREATED_MADE].fetch_add(1, Relaxed);
+                crate::descriptor::host::note_slot(slot, 35);
+            }
+            _ => {}
+        }
     }
 
     fn hold(&self, slot: u32, key: u64) -> bool {
@@ -590,6 +663,17 @@ impl Canon {
                 continue;
             }
             if aged(slot) < long {
+                // Diagnostics (census, black slots read before the round
+                // that tells them): `VICTORY_NO_REST=1` puts no slot to
+                // rest, so one a record names again still shows its view.
+                static NO_REST: OnceLock<bool> = OnceLock::new();
+                if *NO_REST.get_or_init(|| {
+                    let on = crate::switch::on("VICTORY_NO_REST");
+                    tracing::info!(on, "records: no view slot put to rest (VICTORY_NO_REST)");
+                    on
+                }) {
+                    continue;
+                }
                 if self.host.rests(slot) {
                     continue;
                 }
@@ -774,11 +858,13 @@ pub(crate) fn reached(handle: u64) -> bool {
 
 pub(crate) fn told(heap: &Heap, index: u32, handle: u64) {
     if let Some(cell) = heap.named.get(index as usize) {
-        told_at(canon(), cell, handle);
+        told_at(canon(), cell, handle, 34);
     }
 }
 
-fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
+/// `how`: the slot event noted ([`crate::descriptor::host::note_slot`]):
+/// 30 found among the pages written, 33 by the audit, 34 by a call.
+fn told_at(c: &Canon, cell: &AtomicU32, handle: u64, how: u8) {
     let words = read(handle);
     let viewed = viewed(&words);
     if !viewed && cell.load(Relaxed) == 0 {
@@ -800,15 +886,244 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
     }
     let old = cell.swap(slot, AcqRel);
     STATS[MOVED].fetch_add(1, Relaxed);
+    if slot != 0 {
+        crate::descriptor::host::note_slot(slot, how);
+        // Census: the title slot named another view before (41) or nothing (42).
+        if old != slot {
+            crate::descriptor::host::note_slot(slot, if old != 0 { 41 } else { 42 });
+        }
+    }
+    if old != 0 && old != slot {
+        crate::descriptor::host::note_slot(old, 32);
+    }
+    let texture = words[3] & BUFFER == 0;
+    let replaces = slot != 0 && old != 0 && slot != old && texture;
+    // A view that replaces one this title slot showed (a title streaming a
+    // texture in writes its view anew with more mips): shaders read the new
+    // slot from the title's record as soon as the title wrote it, so it must
+    // not be null meanwhile. Its texture gets its host copy now rather than
+    // at a first use heap-indexing shaders never show (made null, the slot
+    // read black for a frame, then grey, then the texture: census run u4),
+    // the old view stands in first, and the new one is shown after its
+    // upload ([`crate::descriptor::host::HostHeap::texture_slots_flip`]).
+    let ready = replaces && told_ready();
+    // Census u9: with no slot put to rest, the black slots were views of
+    // textures with no host copy when told, made null. Every such texture
+    // gets its host copy when its view is told, not at a first use shaders
+    // never show (with a shorter wait for rounds, black slots about half of
+    // run u4's: runs u11-u21). Off with `VICTORY_MAKE_AT_TOLD=0`.
+    static MAKE_AT_TOLD: OnceLock<bool> = OnceLock::new();
+    let make_all = slot != 0
+        && texture
+        && *MAKE_AT_TOLD.get_or_init(|| {
+            let on = std::env::var("VICTORY_MAKE_AT_TOLD").map_or(true, |v| v.trim() != "0");
+            tracing::info!(on, "records: textures told get their host copy at once (VICTORY_MAKE_AT_TOLD)");
+            on
+        });
+    if (ready || make_all) && let Some(resource) = waiting_texture(words[1], words[2]) {
+        let _ = crate::resource::host_copy(resource as crate::object::This);
+        STATS[TOLD_MADE].fetch_add(1, Relaxed);
+    }
+    let stood = |c: &Canon| {
+        let stood = c.host.stand_in(slot, old);
+        if stood {
+            STATS[STOOD].fetch_add(1, Relaxed);
+            crate::descriptor::host::note_slot(slot, 31);
+        }
+        stood
+    };
+    if ready {
+        stood(c);
+    }
+    if slot != 0 && c.host.quick_key(slot) != key_of(words[1], words[2]) {
+        c.host.mirror(slot, c.handle(slot), !texture);
+    }
+    if replaces && !ready {
+        stood(c);
+    }
+    // (Let go of once it stood in: until then nothing may take it.)
     if old != 0 {
         c.release(old);
     }
-    if slot != 0 && c.host.quick_key(slot) != key_of(words[1], words[2]) {
-        c.host.mirror(slot, c.handle(slot), words[3] & BUFFER != 0);
+}
+
+/// Whether the title's copies into its marked heap tell their whole view
+/// records at once ([`copied_now`]): on unless `VICTORY_TOLD_AT_COPY=0`.
+pub(crate) fn told_at_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // (Off by default: runs u15-u18 found no fewer black slots.)
+        let on = std::env::var("VICTORY_TOLD_AT_COPY").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "records: view records the title copies are told as it copies them (VICTORY_TOLD_AT_COPY)");
+        on
+    })
+}
+
+/// A whole view record the title has just copied to `handle` in its marked
+/// heap, on the title's thread. The title copies its descriptor tables
+/// after it sent work that reads them, and the card read them before a
+/// round took the marks (census u14: 95 % of black slots were told 10-45 ms
+/// after the list that read them was sent). A record whose slot shows it
+/// already (nearly all of them) costs three loads; any other is told now.
+#[inline]
+/// `how`: 37 a copy of the title's, 40 a call of ours.
+pub(crate) fn copied_now(handle: u64, how: u8) {
+    let words = read(handle);
+    if words[0] != VIEW_TAG || words[3] & BUFFER != 0 {
+        return;
     }
-    if slot != 0 && old != 0 && slot != old && words[3] & BUFFER == 0 && c.host.stand_in(slot, old)
-    {
-        STATS[STOOD].fetch_add(1, Relaxed);
+    let c = canon();
+    let key = key_of(words[1], words[2]);
+    let named = words[3] & SLOT;
+    if c.holds(named, key) && c.host.quick_key(named) == key {
+        return;
+    }
+    if !budget() {
+        STATS[AT_LEFT].fetch_add(1, Relaxed);
+        return;
+    }
+    STATS[if how == 40 { AT_CALL } else { AT_COPY }].fetch_add(1, Relaxed);
+    crate::descriptor::told_at_copy(handle, how);
+}
+
+/// Whether one more record not ready may be told at once this frame: at most
+/// `VICTORY_AT_ONCE_CAP` a frame (64), and only while the card has room.
+/// Told at once, a texture gets its host copy; while the title loads it
+/// writes ~1450 such records a frame, most written again before a round
+/// (run u16: 256 host copies a frame, 9.3 GB, the card ran out and the
+/// device went). Those left are told by the next round, as before.
+fn budget() -> bool {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static USED: AtomicU64 = AtomicU64::new(0);
+    let cap = *CAP.get_or_init(|| {
+        let cap = std::env::var("VICTORY_AT_ONCE_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(64);
+        tracing::info!(cap, "records: records not ready told at once, at most this many a frame (VICTORY_AT_ONCE_CAP)");
+        cap
+    });
+    let frame = crate::frame::current();
+    if FRAME.swap(frame, Relaxed) != frame {
+        USED.store(0, Relaxed);
+    }
+    USED.load(Relaxed) < cap && crate::resource::room_lately() && USED.fetch_add(1, Relaxed) < cap
+}
+
+/// Whether a view our call wrote over another in the title's marked heap has
+/// the old view stand in for it at once ([`stand_at_call`]): off unless
+/// `VICTORY_STAND_AT_CALL=1`.
+pub(crate) fn stand_at_call_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // Off unless `=1`: runs u21 and u22 showed another texture's pixels
+        // on a face and a body for seconds (memory a texture was placed in
+        // again, its host copy not yet uploaded anew).
+        let on = std::env::var("VICTORY_STAND_AT_CALL").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "records: a view our call writes over another shows the old one until it is ready (VICTORY_STAND_AT_CALL)");
+        on
+    })
+}
+
+/// A record our call just wrote at `handle` in the title's marked heap. The
+/// title writes a view over another while lists that read the entry are
+/// still on the card (census u19: 92 % of black slots, written ~13 ms after
+/// the list was sent, read before the next round): if the slot the new view
+/// names shows nothing yet, the old view is put in it now, a descriptor and
+/// no memory, until the round makes the new one. A record whose slot shows
+/// it already costs three loads.
+#[inline]
+pub(crate) fn stand_at_call(handle: u64) {
+    let words = read(handle);
+    if words[0] != VIEW_TAG || words[3] & BUFFER != 0 {
+        return;
+    }
+    let c = canon();
+    STATS[CALL_LOOKED].fetch_add(1, Relaxed);
+    let named = words[3] & SLOT;
+    if c.holds(named, key_of(words[1], words[2])) && c.host.quick_key(named) == key_of(words[1], words[2]) {
+        return;
+    }
+    let began = crate::clock::Instant::now();
+    crate::descriptor::stand_at_call(handle);
+    STATS[CALL_NS].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// [`stand_at_call`]'s record at `index` of `heap`, whose slot was not ready:
+/// the view the title slot showed stands in for it, if it can (a view of the
+/// same texture, or one kept as like enough). The round tells it as before.
+#[cold]
+pub(crate) fn stood_at_call(heap: &Heap, index: u32, handle: u64) {
+    let Some(cell) = heap.named.get(index as usize) else {
+        return;
+    };
+    let old = cell.load(Acquire);
+    if old == 0 {
+        return;
+    }
+    let c = canon();
+    let words = read(handle);
+    if !viewed(&words) {
+        return;
+    }
+    let slot = resolve(c, &words);
+    if slot == 0 || slot == old {
+        return;
+    }
+    if c.host.stand_in_of(slot, old, true) {
+        STATS[CALL_STOOD].fetch_add(1, Relaxed);
+        crate::descriptor::host::note_slot(slot, 43);
+    } else {
+        STATS[CALL_NOT_STOOD].fetch_add(1, Relaxed);
+    }
+}
+
+/// [`copied_now`]'s record at `index` of `heap`, whose slot was not ready:
+/// told, and a texture with no host copy yet given it, so that its slot is
+/// made (or shows the neutral texture) rather than null.
+#[cold]
+pub(crate) fn told_copied(heap: &Heap, index: u32, handle: u64, how: u8) {
+    let Some(cell) = heap.named.get(index as usize) else {
+        return;
+    };
+    let c = canon();
+    told_at(c, cell, handle, how);
+    let words = read(handle);
+    if !viewed(&words) || words[3] & BUFFER != 0 {
+        return;
+    }
+    let slot = cell.load(Acquire);
+    if slot == 0 || c.host.quick_key(slot) == key_of(words[1], words[2]) {
+        return;
+    }
+    if let Some(resource) = waiting_texture(words[1], words[2]) {
+        let _ = crate::resource::host_copy(resource as crate::object::This);
+        STATS[AT_COPY_MADE].fetch_add(1, Relaxed);
+        c.host.mirror(slot, c.handle(slot), false);
+    }
+}
+
+/// Whether a replacing view is made ready before it is shown ([`told_at`]):
+/// on unless `VICTORY_TOLD_READY=0`.
+fn told_ready() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_TOLD_READY").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "records: replacing texture views made ready before shown (VICTORY_TOLD_READY)");
+        on
+    })
+}
+
+/// The title texture record `(i, generation)` views, if it has no host copy yet.
+fn waiting_texture(i: u32, generation: u32) -> Option<usize> {
+    match crate::descriptor::view_of(i, generation)? {
+        View::Shader(r, _) | View::Unordered(r, _, _)
+            if crate::resource::host_waits(r as crate::object::This) =>
+        {
+            Some(r)
+        }
+        _ => None,
     }
 }
 
@@ -832,6 +1147,9 @@ pub(crate) fn round(required: bool) {
     crate::descriptor::title_view_heaps(|heap| {
         let (start, count) = (heap.start, heap.count());
         let mut runs = crate::port_descriptors::take(start).unwrap_or_default();
+        let sources = crate::port_descriptors::sources(start).unwrap_or_default();
+        let wrote = crate::port_descriptors::written(start).unwrap_or_default();
+        let written = runs.len();
         if required && count != 0 {
             let first = heap.audited.load(Relaxed) % count;
             let len = AUDIT.min(count - first);
@@ -843,10 +1161,31 @@ pub(crate) fn round(required: bool) {
         const A_JOB: usize = 64;
         let cells: &[AtomicU32] = &heap.named;
         crate::jobs::each_view(true, runs.len().div_ceil(A_JOB), &|n| {
-            for &(first, len) in runs.chunks(A_JOB).nth(n).unwrap_or_default() {
+            for (k, &(first, len)) in runs.iter().enumerate().skip(n * A_JOB).take(A_JOB) {
                 for index in first..(first + len).min(count) {
+                    // What wrote it: 30 the title's stores, 38 our calls,
+                    // 39 the title's copies; 33 the audit.
+                    let how = if k >= written {
+                        33
+                    } else {
+                        match sources.get(index as usize).map(|s| s.swap(0, Relaxed)) {
+                            Some(crate::port_descriptors::BY_CALL) => 38,
+                            Some(crate::port_descriptors::BY_COPY) => 39,
+                            _ => 30,
+                        }
+                    };
                     if let Some(cell) = cells.get(index as usize) {
-                        told_at(c, cell, start + u64::from(index) * 32);
+                        told_at(c, cell, start + u64::from(index) * 32, how);
+                        // Census: when the record was written, for the slot it names.
+                        if let Some(at) = wrote.get(index as usize).map(|w| w.load(Relaxed))
+                            && at != 0
+                            && (how == 38 || how == 39)
+                        {
+                            let slot = cell.load(Relaxed);
+                            if slot != 0 {
+                                crate::descriptor::host::note_written(slot, at);
+                            }
+                        }
                     }
                 }
             }
@@ -932,7 +1271,7 @@ pub(crate) fn line(frames: f64) {
         c.free.lock().unwrap_or_else(|e| e.into_inner()).len(),
     );
     tracing::info!(
-        "records per frame: {:.0} title slots told, {:.0} changed what they name, {:.1} named a view slot given away; {:.1} view slots made, {:.1} put to rest, {:.1} freed ({held} taken so far, {free} free again), {:.1} stood in for by what their slot showed; {:.0} tables looked at by draws, {:.0} of their views brought up to date ({:.0} not made yet, {:.0} written by the shader, {:.0} after the list changed, {:.0} first in the list); outside the card's reach: {:.0} copied for a draw ({:.1} KB), {:.0} left; {:.2} buffer views by number made on a copy apart from title memory; {:.0} tables' bases given outside the tables looked at; {:.1} views by number not made for want of their memory",
+        "records per frame: {:.0} title slots told, {:.0} changed what they name, {:.1} named a view slot given away; {:.1} view slots made, {:.1} put to rest, {:.1} freed ({held} taken so far, {free} free again), {:.1} stood in for by what their slot showed ({:.1} of them given their host copy at once); as views are created {:.1} stood in for, {:.1} made; {:.1} copied by the title and {:.1} written by our calls before their slot was ready, told at once ({:.1} given their host copy, {:.1} left to the round); {:.1} written by our calls over a view stood in for by it at once, {:.1} could not be ({:.0} looked at, {:.3} ms on those not ready); {:.0} tables looked at by draws, {:.0} of their views brought up to date ({:.0} not made yet, {:.0} written by the shader, {:.0} after the list changed, {:.0} first in the list); outside the card's reach: {:.0} copied for a draw ({:.1} KB), {:.0} left; {:.2} buffer views by number made on a copy apart from title memory; {:.0} tables' bases given outside the tables looked at; {:.1} views by number not made for want of their memory",
         s[TOLD],
         s[MOVED],
         s[STALE],
@@ -940,6 +1279,17 @@ pub(crate) fn line(frames: f64) {
         s[RESTED],
         s[FREED],
         s[STOOD],
+        s[TOLD_MADE],
+        s[CREATED_STOOD],
+        s[CREATED_MADE],
+        s[AT_COPY],
+        s[AT_CALL],
+        s[AT_COPY_MADE],
+        s[AT_LEFT],
+        s[CALL_STOOD],
+        s[CALL_NOT_STOOD],
+        s[CALL_LOOKED],
+        s[CALL_NS] / 1e6,
         s[SCANNED],
         s[SLOW],
         s[FRESH],

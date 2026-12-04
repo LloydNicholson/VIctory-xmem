@@ -340,6 +340,8 @@ fn lower_mode(
         lower.ray_probe = ray_probe;
         lower.loop_probe = loop_probe;
         lower.fault_tag = fault_tag;
+        lower.pixel_trace = (lower.s.pixel && super::pixel_trace::enabled())
+            .then(super::pixel_trace::current);
         lower.sick = sick && lower.s.pixel;
         if early_depth {
             lower.s.flags |= flags::EARLY_DEPTH_STENCIL;
@@ -715,6 +717,10 @@ struct Lower<'a> {
     fault_tag: Option<u32>,
     sick: bool,
     sick_marks: HashMap<u8, V>,
+    /// `pixel_trace`: the program's tag, in a pixel program while tracing.
+    pixel_trace: Option<u32>,
+    /// `pixel_trace`: the image reads noted so far (each one's site).
+    pixel_trace_sites: u32,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2726,6 +2732,8 @@ impl<'a> Lower<'a> {
             ray_probe: false,
             loop_probe: false,
             fault_tag: None,
+            pixel_trace: None,
+            pixel_trace_sites: 0,
             sick: false,
             sick_marks: HashMap::new(),
         }
@@ -16981,6 +16989,15 @@ impl<'a> Lower<'a> {
                 &args,
             )
         };
+        if self.pixel_trace.is_some() {
+            let rgba = [0u32, 1, 2, 3].map(|ch| match gathered {
+                Some(g) => g[ch as usize],
+                None => self.s.m.extract(c, r, ch),
+            });
+            self.pixel_trace_note(h, rgba);
+        }
+        // (The note's guard leaves the code in a block of its own.)
+        let c = self.cur;
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
         };
@@ -18443,6 +18460,222 @@ impl<'a> Lower<'a> {
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
         over
+    }
+
+    /// `pixel_trace`: the pixel's position as x | y << 16, giving the
+    /// signature an `SV_Position` if it has none.
+    fn pixel_trace_position(&mut self) -> Option<V> {
+        if !self.s.inputs.iter().any(|e| e.kind == 3) {
+            let row = self
+                .s
+                .inputs
+                .iter()
+                .filter_map(|e| e.row)
+                .map(|r| r + 1)
+                .max()
+                .unwrap_or(0);
+            self.s.inputs.push(SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(row),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                half: false,
+            });
+        }
+        match self.fixed_position() {
+            Val::I32(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// `pixel_trace`: notes an image read (handle `h`, its four values) where
+    /// the pixel is one traced.
+    fn pixel_trace_note(&mut self, h: V, rgba: [V; 4]) {
+        use super::pixel_trace::{FRAME, HEAD, RECORD, RECORDS, SLOT, points};
+        if super::pixel_trace::census() {
+            self.zero_census_note(h, rgba);
+            return;
+        }
+        let Some(tag) = self.pixel_trace else { return };
+        let Some(pos) = self.pixel_trace_position() else { return };
+        let site = self.pixel_trace_sites;
+        self.pixel_trace_sites += 1;
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let mut which = zero;
+        let mut hit = None;
+        for (n, &(x, y)) in points().iter().enumerate() {
+            let at = self.s.m.i32(x | y << 16);
+            let here = self.s.m.cmp(c, pred::EQ, pos, at);
+            let k = self.s.m.i32(n as u32);
+            which = self.s.m.select(c, here, k, which);
+            hit = Some(match hit {
+                None => here,
+                Some(h0) => self.s.m.bin(c, Bin::Or, h0, here),
+            });
+        }
+        let Some(hit) = hit else { return };
+        let index = self.s.heap_index.get(&h).copied();
+        let rgba = rgba.map(|v| self.as_int(v));
+        let guarded = self.begin_guarded(Some(hit));
+        let c = self.cur;
+        let storage = self.s.root_uav_handle(SLOT);
+        let undef = self.s.m.undef(self.s.t.i32);
+        let one = self.s.m.i32(1);
+        let add = self.s.m.i32(0);
+        let counter = self.s.m.i32(0);
+        let n = self.s.op(
+            c,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            self.s.t.i32,
+            78,
+            &[storage, add, counter, undef, undef, one],
+        );
+        let mask_n = self.s.m.i32(RECORDS - 1);
+        let n = self.s.m.bin(c, Bin::And, n, mask_n);
+        let stride = self.s.m.i32(4 * RECORD);
+        let base = self.s.m.i32(4 * HEAD);
+        let at = self.s.m.bin(c, Bin::Mul, n, stride);
+        let at = self.s.m.bin(c, Bin::Add, at, base);
+        let align = self.s.m.i32(4);
+        let mask = self.s.m.i8(15);
+        let frame_at = self.s.m.i32(4 * FRAME);
+        let first = self.s.m.i8(1);
+        let loaded = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[storage, frame_at, undef, first, align],
+        );
+        let frame = self.s.m.extract(c, loaded, 0);
+        let frame = self.as_int(frame);
+        let k16 = self.s.m.i32(16);
+        let site_v = self.s.m.i32(site);
+        let site_v = self.s.m.bin(c, Bin::Mul, site_v, k16);
+        let site_v = self.s.m.bin(c, Bin::Or, site_v, which);
+        let index = index.unwrap_or_else(|| self.s.m.i32(u32::MAX));
+        let tag_v = self.s.m.i32(tag);
+        let k16b = self.s.m.i32(16);
+        let at2 = self.s.m.bin(c, Bin::Add, at, k16b);
+        for (byte, words) in [(at, [frame, tag_v, site_v, index]), (at2, rgba)] {
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                self.s.t.void,
+                140,
+                &[storage, byte, undef, words[0], words[1], words[2], words[3], mask, align],
+            );
+        }
+        self.end_guarded(guarded, &[]);
+    }
+
+    /// `VICTORY_ZERO_CENSUS`: on the pixel grid, marks the read's view heap
+    /// slot in this frame's "only zero" or "colour" bit set
+    /// (see [`super::pixel_trace::census`]).
+    fn zero_census_note(&mut self, h: V, rgba: [V; 4]) {
+        use super::pixel_trace::{FRAME, GRID, HEAD, SET_WORDS, SETS, SLOT};
+        if self.pixel_trace.is_none() {
+            return;
+        }
+        let Some(index) = self.s.heap_index.get(&h).copied() else { return };
+        let Some(pos) = self.pixel_trace_position() else { return };
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let grid = self.s.m.i32(GRID);
+        let off = self.s.m.bin(c, Bin::And, pos, grid);
+        let on_grid = self.s.m.cmp(c, pred::EQ, off, zero);
+        let limit = self.s.m.i32(SET_WORDS * 32);
+        let in_range = self.s.m.cmp(c, pred::IULT, index, limit);
+        let hit = self.s.m.bin(c, Bin::And, on_grid, in_range);
+        let rgba = rgba.map(|v| self.as_int(v));
+        let guarded = self.begin_guarded(Some(hit));
+        let c = self.cur;
+        let rg = self.s.m.bin(c, Bin::Or, rgba[0], rgba[1]);
+        let rgb = self.s.m.bin(c, Bin::Or, rg, rgba[2]);
+        // (-0.0 is black too.)
+        let sign = self.s.m.i32(0x7fff_ffff);
+        let rgb = self.s.m.bin(c, Bin::And, rgb, sign);
+        let is_zero = self.s.m.cmp(c, pred::EQ, rgb, zero);
+        let storage = self.s.root_uav_handle(SLOT);
+        let undef = self.s.m.undef(self.s.t.i32);
+        let align = self.s.m.i32(4);
+        let first = self.s.m.i8(1);
+        let frame_at = self.s.m.i32(4 * FRAME);
+        let loaded = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[storage, frame_at, undef, first, align],
+        );
+        let frame = self.s.m.extract(c, loaded, 0);
+        let frame = self.as_int(frame);
+        let sets = self.s.m.i32(SETS - 1);
+        let set = self.s.m.bin(c, Bin::And, frame, sets);
+        let set_words = self.s.m.i32(2 * SET_WORDS);
+        let base = self.s.m.bin(c, Bin::Mul, set, set_words);
+        let head = self.s.m.i32(HEAD);
+        let base = self.s.m.bin(c, Bin::Add, base, head);
+        let colour = self.s.m.i32(SET_WORDS);
+        let half = self.s.m.select(c, is_zero, zero, colour);
+        let base = self.s.m.bin(c, Bin::Add, base, half);
+        let five = self.s.m.i32(5);
+        let word = self.s.m.bin(c, Bin::LShr, index, five);
+        let word = self.s.m.bin(c, Bin::Add, base, word);
+        let four = self.s.m.i32(4);
+        let byte = self.s.m.bin(c, Bin::Mul, word, four);
+        let low = self.s.m.i32(31);
+        let shift = self.s.m.bin(c, Bin::And, index, low);
+        let one = self.s.m.i32(1);
+        let bit = self.s.m.bin(c, Bin::Shl, one, shift);
+        let or = self.s.m.i32(2);
+        self.s.op(
+            c,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            self.s.t.i32,
+            78,
+            &[storage, or, byte, undef, undef, bit],
+        );
+        // The list's serial, kept (highest) for a slot read as zero (only
+        // then: an atomic for every read cost a third of the frame rate, u13).
+        let zero_only = self.begin_guarded(Some(is_zero));
+        let c = self.cur;
+        let stamp_at = self.s.m.i32(4 * super::pixel_trace::STAMP);
+        let loaded = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[storage, stamp_at, undef, first, align],
+        );
+        let stamp = self.s.m.extract(c, loaded, 0);
+        let value = self.as_int(stamp);
+        let stamps = self.s.m.i32(super::pixel_trace::stamps());
+        let at = self.s.m.bin(c, Bin::Add, stamps, index);
+        let at = self.s.m.bin(c, Bin::Mul, at, four);
+        let umax = self.s.m.i32(7);
+        self.s.op(
+            c,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            self.s.t.i32,
+            78,
+            &[storage, umax, at, undef, undef, value],
+        );
+        self.end_guarded(zero_only, &[]);
+        self.end_guarded(guarded, &[]);
     }
 
     pub(super) fn loop_probe_count(&mut self, word: u32) -> V {

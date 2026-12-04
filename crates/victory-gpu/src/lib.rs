@@ -70,6 +70,8 @@ pub mod pipeline;
 #[cfg(windows)]
 mod card_pool;
 #[cfg(windows)]
+mod pixel_trace;
+#[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
@@ -112,6 +114,8 @@ mod texback;
 #[cfg(windows)]
 mod texlate;
 #[cfg(windows)]
+#[cfg(windows)]
+mod tex_in_place;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]

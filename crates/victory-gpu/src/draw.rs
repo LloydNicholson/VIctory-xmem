@@ -729,6 +729,12 @@ const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 /// it. A look reads 48 KiB.
 const BLANK_RECHECK_FRAMES: u64 = 8;
 
+/// Since the start, for the pop watch's frame lines (copy timing, never
+/// reset): content written under uploaded texture slots, those slots
+/// uploaded again, looks that found a copy's memory changed (untold, told),
+/// uploads from memory that read all zeros, and whole uploads.
+pub(crate) static COPY_EVENTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 /// Since the start: whole uploads of textures picked by index from memory
 /// that read all zeros, and of those found filled by a later look.
 pub(crate) static HEAP_TEXTURES_BLANK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2066,6 +2072,21 @@ impl State {
             }
             for &(slot, param) in &stage.root_uavs {
                 if Some(param) == stage.page_param {
+                    continue;
+                }
+                if slot == victory_shader::emit::pixel_trace::SLOT {
+                    // Ours: where pixel programs note their reads.
+                    if let Some(gpu) = crate::pixel_trace::bind(list) {
+                        // SAFETY: an open list; the buffer lives as long as
+                        // the process and the list holds it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        }
+                    }
                     continue;
                 }
                 if slot == victory_shader::emit::SLOT_FAULTS {
@@ -3604,6 +3625,7 @@ impl State {
                 }
                 again_in = 1;
                 HEAP_TEXTURES_RECHECKED[1 + usize::from(notified)].fetch_add(1, Ordering::Relaxed);
+                COPY_EVENTS[2 + usize::from(notified)].fetch_add(1, Ordering::Relaxed);
             }
             let mut partly = None;
             let mut there = None;
@@ -3793,6 +3815,7 @@ impl State {
                     }
                     if blank {
                         HEAP_TEXTURES_BLANK[0].fetch_add(1, Ordering::Relaxed);
+                        COPY_EVENTS[4].fetch_add(1, Ordering::Relaxed);
                     }
                     host.texture_slot_recheck(
                         index,
@@ -3818,6 +3841,7 @@ impl State {
                         });
                         if blank {
                             HEAP_TEXTURES_BLANK[0].fetch_add(1, Ordering::Relaxed);
+                        COPY_EVENTS[4].fetch_add(1, Ordering::Relaxed);
                         }
                         host.texture_slot_recheck(
                             index,
@@ -3976,6 +4000,7 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            COPY_EVENTS[5].fetch_add(1, Ordering::Relaxed);
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
@@ -3984,6 +4009,7 @@ impl State {
                     });
                     if blank {
                         HEAP_TEXTURES_BLANK[0].fetch_add(1, Ordering::Relaxed);
+                        COPY_EVENTS[4].fetch_add(1, Ordering::Relaxed);
                     }
                     host.texture_slot_recheck(
                         index,

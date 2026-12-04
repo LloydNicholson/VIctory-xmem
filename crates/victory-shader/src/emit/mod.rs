@@ -102,6 +102,7 @@ mod probe_tests;
 #[cfg(all(test, windows))]
 mod raw_load_tests;
 pub mod loop_probe;
+pub mod pixel_trace;
 pub mod ray_probe;
 mod rect;
 mod sampler;
@@ -946,6 +947,7 @@ fn emit_program(
         && blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS;
     glass_dither::set(glass_dither::applies_to(c.bytes));
     glass_dirt::set(glass_dirt::applies_to(c.bytes));
+    pixel_trace::set(c.bytes);
     let l = lower::lower_with_exits(
         &lower::Parts {
             native,
