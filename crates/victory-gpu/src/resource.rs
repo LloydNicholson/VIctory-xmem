@@ -1250,6 +1250,10 @@ struct Hosted {
     /// Its host copy was let go and is made again with only its first
     /// page's levels at first (slice 2b, [`come_back_small`]).
     small_first: std::sync::atomic::AtomicBool,
+    /// It had a host copy once: a backlog makes only a texture's first copy
+    /// small ([`crate::vram::small_backlog`]), never one that grew or came
+    /// back.
+    made_once: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
@@ -1463,7 +1467,9 @@ fn want_level_in(this: This, first: u32, asked: Asked) {
         // ([`crate::vram::small_backlog`]).
         if asked == Asked::Copy {
             r.host.small_first.store(false, Relaxed);
-        } else if crate::vram::backlog() && small_possible(r) {
+        } else if crate::vram::backlog() && !r.host.made_once.load(Relaxed) && small_possible(r) {
+            // (Only its first copy: one that grew is not made small again,
+            // or a backlog that came back in between kept it small.)
             r.host.small_first.store(true, Relaxed);
         }
         return;
@@ -1476,9 +1482,12 @@ fn want_level_in(this: This, first: u32, asked: Asked) {
     let state = host.small_first.load(Relaxed);
     if state != SMALL_NO && asked != Asked::Copy {
         let pass = asked == Asked::Pass;
-        // (Not while the pass is behind: the whole copy's upload would
-        // take the budget of slots that show nothing yet.)
-        let room = state == SMALL_FILLED && pass && room_lately() && !crate::vram::backlog();
+        // (Not while the pass is behind, at first: the whole copy's upload
+        // would take the budget of slots that show nothing yet. A copy let
+        // out of the park ([`SMALL_DUE`]) has waited its turn.)
+        let room = pass
+            && room_lately()
+            && (state == SMALL_DUE || (state == SMALL_FILLED && !crate::vram::backlog()));
         match growth(state, pass, room) {
             Growth::Keep => return,
             Growth::Park => {
@@ -1819,12 +1828,13 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
         let mut host = HostTexture::new(texture, state);
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
+        let first_copy = !r.host.made_once.swap(true, Relaxed);
         if made_small {
             host.small_first.store(SMALL_MADE, Relaxed);
             crate::vram::SMALL_FIRST[0].fetch_add(1, Relaxed);
             crate::vram::SMALL_FIRST[1].fetch_add(host.bytes, Relaxed);
             crate::vram::SMALL_HELD.fetch_add(1, Relaxed);
-            if r.host.let_go_ms.load(Relaxed) == 0 {
+            if first_copy {
                 crate::vram::BACKLOG_SMALL.fetch_add(1, Relaxed);
             }
         }
@@ -2541,8 +2551,11 @@ pub(crate) const SMALL_NO: u8 = 0;
 pub(crate) const SMALL_MADE: u8 = 1;
 /// Its upload ran: it may grow whole.
 pub(crate) const SMALL_FILLED: u8 = 2;
-/// Waiting for room to grow ([`grow_parked`]).
+/// Waiting for room to grow, or for a backlog to end ([`grow_parked`]).
 pub(crate) const SMALL_PARKED: u8 = 3;
+/// Let out of the park: grows at the pass's next visit if the card has room,
+/// backlog or not.
+pub(crate) const SMALL_DUE: u8 = 4;
 
 /// What a slot's asking does to a copy that came back small first.
 #[derive(Debug, PartialEq, Eq)]
@@ -2562,25 +2575,40 @@ enum Growth {
 fn growth(state: u8, grow_small: bool, room: bool) -> Growth {
     match state {
         SMALL_NO => Growth::Now,
-        SMALL_FILLED if grow_small && room => Growth::Now,
-        SMALL_FILLED if grow_small => Growth::Park,
+        SMALL_FILLED | SMALL_DUE if grow_small && room => Growth::Now,
+        SMALL_FILLED | SMALL_DUE if grow_small => Growth::Park,
         _ => Growth::Keep,
     }
 }
 
-/// [`SMALL_FILLED`] to [`SMALL_PARKED`]: true the first time only.
+/// [`SMALL_FILLED`] or [`SMALL_DUE`] to [`SMALL_PARKED`]: true the first
+/// time only.
 fn park_once(state: &std::sync::atomic::AtomicU8) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     state
         .compare_exchange(SMALL_FILLED, SMALL_PARKED, Relaxed, Relaxed)
+        .or_else(|_| state.compare_exchange(SMALL_DUE, SMALL_PARKED, Relaxed, Relaxed))
         .is_ok()
 }
 
 /// Copies that came back small first and wait for room to grow, with where
 /// their texture starts.
 #[cfg(windows)]
-static GROW_PARKED: std::sync::Mutex<Vec<(u64, std::sync::Weak<HostTexture>)>> =
-    std::sync::Mutex::new(Vec::new());
+static GROW_PARKED: std::sync::Mutex<Vec<Parked>> = std::sync::Mutex::new(Vec::new());
+
+/// A parked copy: where its texture starts, the copy, and when it was
+/// parked (`crate::host::now_ms`).
+#[cfg(windows)]
+type Parked = (u64, std::sync::Weak<HostTexture>, u64);
+
+/// How long a copy parked while the pass is behind waits at most: then it
+/// grows, backlog or not (a backlog can last as long as the world streams).
+const BACKLOG_GROW_MS: u64 = 1_000;
+
+/// Whether a copy parked at `parked` is let out at `now`.
+fn parked_out(parked: u64, now: u64, backlog: bool) -> bool {
+    !backlog || now.saturating_sub(parked) >= BACKLOG_GROW_MS
+}
 
 /// Whether texture `r` can come back with only its first page's levels: a
 /// placed texture (only those grow back, [`want_level`]) that has such
@@ -2623,10 +2651,8 @@ pub(crate) fn small_filled(copy: &HostTexture, start: u64) {
 /// holds can still be let go for that room.
 #[cfg(windows)]
 fn park(start: u64, copy: &std::sync::Arc<HostTexture>) {
-    GROW_PARKED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((start, std::sync::Arc::downgrade(copy)));
+    let at = crate::host::now_ms();
+    crate::lock(&GROW_PARKED).push((start, std::sync::Arc::downgrade(copy), at));
 }
 
 /// The card has room: the copies parked for lack of it may grow
@@ -2634,17 +2660,27 @@ fn park(start: u64, copy: &std::sync::Arc<HostTexture>) {
 #[cfg(windows)]
 pub(crate) fn grow_parked() {
     use std::sync::atomic::Ordering::Relaxed;
-    let parked = std::mem::take(&mut *GROW_PARKED.lock().unwrap_or_else(|e| e.into_inner()));
-    if parked.is_empty() {
-        return;
-    }
+    let (now, backlog) = (crate::host::now_ms(), crate::vram::backlog());
+    let out: Vec<Parked> = {
+        let mut parked = crate::lock(&GROW_PARKED);
+        if parked.is_empty() {
+            return;
+        }
+        // (Those not let out stay parked: let out and parked again at
+        // once, their slots would be due every pass.)
+        let (out, stay) = std::mem::take(&mut *parked)
+            .into_iter()
+            .partition(|&(_, _, at)| parked_out(at, now, backlog));
+        *parked = stay;
+        out
+    };
     // (A copy let go since is gone: its texture comes back anew.)
-    let starts = parked
+    let starts = out
         .into_iter()
-        .filter_map(|(start, copy)| {
+        .filter_map(|(start, copy, _)| {
             let _ = copy.upgrade()?.small_first.compare_exchange(
                 SMALL_PARKED,
-                SMALL_FILLED,
+                SMALL_DUE,
                 Relaxed,
                 Relaxed,
             );
@@ -3614,6 +3650,7 @@ fn hand_out_resource(
             gone: std::sync::atomic::AtomicBool::new(false),
             let_go_ms: Default::default(),
             small_first: Default::default(),
+            made_once: Default::default(),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
@@ -5977,6 +6014,30 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(growth(SMALL_FILLED, true, true), Now);
         assert_eq!(growth(SMALL_FILLED, true, false), Park);
         assert_eq!(growth(SMALL_PARKED, true, true), Keep);
+        assert_eq!(growth(SMALL_DUE, true, true), Now);
+        assert_eq!(growth(SMALL_DUE, true, false), Park);
+        assert_eq!(growth(SMALL_DUE, false, true), Keep);
+    }
+
+    /// A copy parked while the pass is behind grows after
+    /// [`BACKLOG_GROW_MS`] even if the backlog never ends; without one, at
+    /// once.
+    #[test]
+    fn a_backlog_holds_a_parked_copy_for_a_while_only() {
+        assert!(parked_out(1_000, 1_000, false));
+        assert!(!parked_out(1_000, 1_000 + BACKLOG_GROW_MS - 1, true));
+        assert!(parked_out(1_000, 1_000 + BACKLOG_GROW_MS, true));
+    }
+
+    #[test]
+    fn a_due_copy_is_parked_once() {
+        let state = std::sync::atomic::AtomicU8::new(SMALL_DUE);
+        assert!(park_once(&state));
+        assert!(!park_once(&state));
+        assert_eq!(
+            state.load(std::sync::atomic::Ordering::Relaxed),
+            SMALL_PARKED
+        );
     }
 
     #[test]
@@ -6141,6 +6202,7 @@ float4 lit() : SV_Target { return 1.0; }
         // Never let go: only the backlog makes it small.
         r.host.small_first.store(false, Relaxed);
         r.host.let_go_ms.store(0, Relaxed);
+        r.host.made_once.store(false, Relaxed);
         let backlog = |on| crate::vram::BACKLOG_IN_TEST.set(Some(on));
         backlog(true);
         want_level_shown(texture, 0, Asked::Slot);
@@ -6151,11 +6213,27 @@ float4 lit() : SV_Target { return 1.0; }
         small_filled(&small, r.data() as u64);
         want_level_shown(texture, 0, Asked::Pass);
         assert_eq!(host_copy(texture).unwrap().serial, small.serial);
+        // Parked for the backlog (let out after a while all the same:
+        // `a_backlog_holds_a_parked_copy_for_a_while_only`), out when it ends.
+        grow_parked();
+        // (Another test's thread, with no backlog, may let it out.)
+        assert!(matches!(
+            small.small_first.load(Relaxed),
+            SMALL_PARKED | SMALL_DUE
+        ));
+        backlog(false);
+        grow_parked();
+        assert_eq!(small.small_first.load(Relaxed), SMALL_DUE);
+        backlog(true);
         // A copy into it needs it whole, backlog or not.
         want_level_shown(texture, 0, Asked::Copy);
         assert_eq!(host_copy(texture).unwrap().base, 0);
+        // Its copy gone with the backlog still on: made whole again, not
+        // small (only a first copy is).
+        r.host.made.lock().unwrap_or_else(|e| e.into_inner()).take();
+        want_level_shown(texture, 0, Asked::Slot);
+        assert_eq!(host_copy(texture).unwrap().base, 0);
         backlog(false);
-        grow_parked();
     }
 
     /// Without a backlog a texture's first copy is whole, as before.

@@ -3691,8 +3691,9 @@ impl State {
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`).
         let baking = crate::texture::BAKING.get();
-        // Copies that came back small first and waited for room grow now.
-        if room && !crate::vram::backlog() {
+        // Copies that came back small first and waited for room grow now
+        // (while the pass is behind, those that waited long enough).
+        if room {
             crate::resource::grow_parked();
         }
         if room && (baking) {
