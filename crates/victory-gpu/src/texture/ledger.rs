@@ -31,8 +31,7 @@ const FILLS: [&str; 2] = [
 const LIVED: [&str; 4] = ["under_1s", "under_5s", "under_30s", "longer"];
 
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_LEDGER").is_some_and(|v| v == "1"))
+    crate::switch_is_1!("VICTORY_TEXTURE_LEDGER")
 }
 
 static UPLOADS: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
@@ -136,7 +135,7 @@ pub(crate) fn shown(at: usize, len: usize, pool: u32, offset: u64) {
     if !on() {
         return;
     }
-    let mut places = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut places = crate::lock(&PLACES);
     hide(&mut places, at, len);
     places.insert(at, (len, pool, offset));
 }
@@ -145,15 +144,11 @@ pub(crate) fn hidden(at: usize, len: usize) {
     if !on() {
         return;
     }
-    hide(
-        &mut PLACES.lock().unwrap_or_else(|e| e.into_inner()),
-        at,
-        len,
-    );
+    hide(&mut crate::lock(&PLACES), at, len);
 }
 
 fn place(at: usize) -> Option<Place> {
-    let places = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    let places = crate::lock(&PLACES);
     let (&base, &(len, pool, offset)) = places.range(..=at).next_back()?;
     (at < base + len).then(|| (pool, offset + (at - base) as u64))
 }
@@ -316,7 +311,7 @@ fn work(heard: mpsc::Receiver<Event>) {
                 let head =
                     found.map(|(_, head, _)| (shape[2], shape[0] / side, shape[1] / side, head));
                 let holes = found.is_some_and(|(_, _, holes)| holes);
-                let mut tally = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+                let mut tally = crate::lock(&TALLY);
                 let tally = tally.get_or_insert_with(Tally::default);
                 let before = copies.remove(&serial);
                 let class = match (whole, head) {
@@ -438,9 +433,9 @@ pub(crate) fn line(frames: f64) {
             ms(batch_us)
         );
         static BEFORE: Mutex<[[[u64; 2]; 11]; 2]> = Mutex::new([[[0; 2]; 11]; 2]);
-        let tally = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+        let tally = crate::lock(&TALLY);
         if let Some(tally) = tally.as_ref() {
-            let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut before = crate::lock(&BEFORE);
             for (fill, (now, was)) in FILLS.iter().zip(tally.classes.iter().zip(before.iter())) {
                 let contents: Vec<String> = CONTENTS
                     .iter()

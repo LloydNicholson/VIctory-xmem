@@ -110,6 +110,8 @@ mod switch;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
+mod copyloc;
+#[cfg(windows)]
 mod texback;
 #[cfg(windows)]
 mod texlate;
@@ -157,6 +159,22 @@ pub fn frames_begun() -> u64 {
 pub(crate) fn two(x: f64) -> f64 {
     (x * 100.0).round() / 100.0
 }
+
+/// `m` locked, whether or not a thread panicked holding it: what it guards
+/// stays usable, as every lock of this crate takes it.
+pub(crate) fn lock<T: ?Sized>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether switch `name` is `1` (asked once; read from the environment the
+/// first time).
+macro_rules! switch_is_1 {
+    ($name:literal) => {{
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os($name).is_some_and(|v| v == "1"))
+    }};
+}
+pub(crate) use switch_is_1;
 #[cfg(windows)]
 pub use inplace::{
     page_shown_at, title_memory_freeing, title_memory_section, title_memory_section_gone,

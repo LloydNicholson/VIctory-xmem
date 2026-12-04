@@ -73,7 +73,7 @@ static PARTLY: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> =
 
 /// A view of placed texture `texture` from level `first` is made.
 pub(crate) fn viewed(texture: usize, first: u32) {
-    let mut partly = PARTLY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut partly = crate::lock(&PARTLY);
     let partly = partly.get_or_insert_with(std::collections::HashMap::new);
     if first == 0 {
         if let Some(since) = partly.remove(&texture) {
@@ -86,7 +86,7 @@ pub(crate) fn viewed(texture: usize, first: u32) {
 
 /// A texture is let go: no longer waited for.
 pub(crate) fn gone(texture: usize) {
-    if let Some(partly) = PARTLY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    if let Some(partly) = crate::lock(&PARTLY).as_mut() {
         partly.remove(&texture);
     }
 }

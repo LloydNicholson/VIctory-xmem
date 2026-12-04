@@ -4,8 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ACTION_MEMORY").is_some_and(|v| v == "1"))
+    crate::switch_is_1!("VICTORY_ACTION_MEMORY")
 }
 
 // A whole 1s bin of work, not a sample of the rate-limited warnings.
@@ -36,10 +35,7 @@ pub(crate) fn fault(page: u64) {
         return;
     }
     static SEEN: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
-    let mut seen = SEEN
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut seen = crate::lock(SEEN.get_or_init(Default::default));
     if seen.len() >= 128 || !seen.insert(page) {
         return;
     }

@@ -307,16 +307,28 @@ mod tests {
     #[test]
     fn backlog_starts_high_and_ends_after_a_quiet_hold() {
         // Off until a pass finds the high mark.
-        assert_eq!(backlog_next(false, 0, BACKLOG_ON - 1, 1_000), (false, 0, false));
-        assert_eq!(backlog_next(false, 0, BACKLOG_ON, 1_000), (true, 1_000, false));
+        assert_eq!(
+            backlog_next(false, 0, BACKLOG_ON - 1, 1_000),
+            (false, 0, false)
+        );
+        assert_eq!(
+            backlog_next(false, 0, BACKLOG_ON, 1_000),
+            (true, 1_000, false)
+        );
         // Once on, the low mark keeps it on.
-        assert_eq!(backlog_next(true, 1_000, BACKLOG_OFF, 1_100), (true, 1_100, false));
+        assert_eq!(
+            backlog_next(true, 1_000, BACKLOG_OFF, 1_100),
+            (true, 1_100, false)
+        );
         // A heap with few slots due does not end it within the hold.
         assert_eq!(backlog_next(true, 1_100, 3, 1_200), (true, 1_100, false));
         // Quiet for the whole hold: it ends, once.
         let end = 1_100 + BACKLOG_HOLD_MS;
         assert_eq!(backlog_next(true, 1_100, 3, end), (false, 1_100, true));
-        assert_eq!(backlog_next(false, 1_100, 3, end + 1), (false, 1_100, false));
+        assert_eq!(
+            backlog_next(false, 1_100, 3, end + 1),
+            (false, 1_100, false)
+        );
     }
 
     #[test]

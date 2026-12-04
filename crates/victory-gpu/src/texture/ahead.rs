@@ -48,7 +48,7 @@ pub(crate) struct Job {
 impl Job {
     /// Calls `f` when the copy has run: now if it has.
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
-        let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
+        let mut then = crate::lock(&self.then);
         match then.as_mut() {
             Some(then) => then.push(Box::new(f)),
             None => {
@@ -90,7 +90,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     };
     let copy = crate::resource::host_copy(resource)?;
     if copy.ahead.load(Relaxed) == PENDING {
-        let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        let way = crate::lock(&ON_THEIR_WAY);
         return way
             .iter()
             .find(|(serial, _)| *serial == copy.serial)
@@ -101,11 +101,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
         || copy.grown.load(Relaxed)
-        || copy
-            .holds
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        || crate::lock(&copy.holds).is_some()
         || !crate::pool::fresh(&copy.texture)
         || super::host_wrote(resource as usize)
         || crate::resource::alias_of(resource).is_some()
@@ -146,20 +142,13 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         then: Mutex::new(Some(Vec::new())),
     });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
-    ON_THEIR_WAY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((job.copy.serial, job.clone()));
+    crate::lock(&ON_THEIR_WAY).push((job.copy.serial, job.clone()));
     Some(Taken::New(job))
 }
 
 /// Sends a job of [`take`] on its way.
 pub(crate) fn send(job: &Arc<Job>) {
-    QUEUE
-        .0
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back(job.clone());
+    crate::lock(&QUEUE.0).push_back(job.clone());
     QUEUE.1.notify_one();
 }
 
@@ -170,7 +159,7 @@ pub(crate) fn listed(copy: &HostTexture) {
         return;
     }
     STATS[5].fetch_add(1, Relaxed);
-    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut way = crate::lock(&ON_THEIR_WAY);
     let started = crate::clock::Instant::now();
     while way.iter().any(|(serial, _)| *serial == copy.serial)
         && started.elapsed().as_millis() < 1000
@@ -249,7 +238,7 @@ impl Worker {
         loop {
             let mut jobs = Vec::new();
             {
-                let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+                let mut queue = crate::lock(&QUEUE.0);
                 while queue.is_empty() {
                     queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
                 }
@@ -348,7 +337,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     {
-        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut way = crate::lock(&ON_THEIR_WAY);
         way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
         LANDED.notify_all();
     }
@@ -368,7 +357,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
                 STATS[5].load(Relaxed)
             );
         }
-        let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let then = crate::lock(&job.then).take();
         for f in then.into_iter().flatten() {
             f();
         }

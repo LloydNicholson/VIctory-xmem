@@ -100,7 +100,7 @@ fn ready_buffer(size: u64) -> Option<ID3D12Resource> {
     if !pooled(size) {
         return None;
     }
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool = crate::lock(&POOL);
     let group = pool.by_size.get_mut(&size)?;
     let buffer = group.pop()?;
     if group.is_empty() {
@@ -114,7 +114,7 @@ fn recycle(size: u64, buffer: ID3D12Resource) {
     if !pooled(size) {
         return;
     }
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool = crate::lock(&POOL);
     let charge = size.next_multiple_of(65536);
     if pool.bytes + charge <= 32 << 20 {
         pool.bytes += charge;
@@ -133,7 +133,7 @@ fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
         valid: AtomicBool::new(true),
         busy: Mutex::new(()),
     });
-    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tickets = crate::lock(&TICKETS);
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
     TRACKING.store(true, Ordering::Relaxed);
@@ -145,7 +145,7 @@ fn invalidate(matches: impl Fn(usize, usize, usize) -> bool) {
         return;
     }
     let hit: Vec<Arc<Ticket>> = {
-        let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tickets = crate::lock(&TICKETS);
         let mut hit = Vec::new();
         tickets.retain(|weak| {
             let Some(ticket) = weak.upgrade() else {
@@ -159,11 +159,9 @@ fn invalidate(matches: impl Fn(usize, usize, usize) -> bool) {
         });
         hit
     };
-    KEPT.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|((owner, at, end), _)| !matches(*owner, *at, *end));
+    crate::lock(&KEPT).retain(|((owner, at, end), _)| !matches(*owner, *at, *end));
     for ticket in hit {
-        drop(ticket.busy.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(crate::lock(&ticket.busy));
     }
 }
 
@@ -303,7 +301,7 @@ pub(crate) fn land(backs: Vec<Back>) {
         return;
     }
     {
-        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waiting = crate::lock(&WAITING);
         for back in backs {
             let key = back.key();
             waiting.retain(|older| older.key() != key);
@@ -319,7 +317,7 @@ pub(crate) fn flush() {
         return;
     }
     let backs = {
-        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waiting = crate::lock(&WAITING);
         WAITS.store(false, Ordering::Release);
         std::mem::take(&mut *waiting)
     };
@@ -332,7 +330,7 @@ pub(crate) fn flush() {
 fn put(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
-    let _busy = back.ticket.busy.lock().unwrap_or_else(|e| e.into_inner());
+    let _busy = crate::lock(&back.ticket.busy);
     static UNTILED: AtomicU64 = AtomicU64::new(0);
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
@@ -348,7 +346,7 @@ fn put(back: &Back) {
     let size = end - at;
     let key = back.key();
     let kept = {
-        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = crate::lock(&KEPT);
         kept.iter()
             .position(|(k, bytes)| *k == key && bytes.len() == size)
             .map(|i| kept.swap_remove(i).1)
@@ -409,9 +407,7 @@ fn put(back: &Back) {
     unsafe { back.buffer.Unmap(0, None) };
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     if back.ticket.valid.load(Ordering::Acquire) {
-        KEPT.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((key, tiled));
+        crate::lock(&KEPT).push((key, tiled));
     }
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
