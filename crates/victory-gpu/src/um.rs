@@ -247,6 +247,11 @@ unsafe impl Sync for Um {}
 
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
+/// Of [`LIVE_VRAM`], what pools put on the card whole hold
+/// (`Um::card_memory`): it never moves down.
+static FIXED_VRAM: AtomicU64 = AtomicU64::new(0);
+/// The card's memory the CPU reaches (`card_memory`).
+static REACHED: AtomicU64 = AtomicU64::new(0);
 
 const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
@@ -512,6 +517,7 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
+    REACHED.store(reached, Ordering::Relaxed);
     Some((
         kind as u32,
         reached
@@ -904,6 +910,7 @@ impl Um {
         } else {
             if pool.vram {
                 LIVE_VRAM.fetch_sub(pool.bytes, Ordering::Relaxed);
+                FIXED_VRAM.fetch_sub(pool.bytes, Ordering::Relaxed);
             }
             unsafe { (self.free)(self.device, pool.memory, std::ptr::null()) };
         }
@@ -946,6 +953,7 @@ impl Um {
         }
         let got = self.memory_of(bytes, kind)?;
         LIVE_VRAM.fetch_add(bytes, Ordering::Relaxed);
+        FIXED_VRAM.fetch_add(bytes, Ordering::Relaxed);
         Some(got)
     }
 
@@ -1859,6 +1867,16 @@ pub(crate) fn panel_counts() -> (u64, u64, u64, u64) {
         STATS[6].load(Ordering::Relaxed),
         STATS[7].load(Ordering::Relaxed),
     )
+}
+
+/// Title memory on the card, what of it never moves down, and the card's
+/// memory the CPU reaches, in bytes.
+pub(crate) fn on_card() -> [u64; 3] {
+    [
+        LIVE_VRAM.load(Ordering::Relaxed),
+        FIXED_VRAM.load(Ordering::Relaxed),
+        REACHED.load(Ordering::Relaxed),
+    ]
 }
 
 pub(crate) fn line() -> Option<String> {

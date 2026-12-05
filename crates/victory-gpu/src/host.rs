@@ -154,6 +154,13 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Where [`vram_keep`] stops keeping idle host copies for ten minutes: 80 %
+/// of the budget. Title memory on the card counts in what is compared with
+/// it, so [`crate::vram`] keeps the title's room below it.
+pub(crate) fn keep_line(budget: u64) -> u64 {
+    budget / 100 * 80
+}
+
 /// How long host copies of textures the title fills must have been idle to
 /// be let go, in milliseconds, and how many bytes of them go at most (the
 /// longest idle first): none but those of ten minutes while what is in use
@@ -176,14 +183,30 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
         return (5_000, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(80) {
-        (KEPT_MS, u64::MAX)
+    match keep_band(budget, used) {
+        0 => (KEPT_MS, u64::MAX),
+        1 => (GENTLE_MS, (used - share(76)).min(GENTLE_CAP)),
+        2 => (ACTIVE_MS, (used - share(78)).min(ACTIVE_CAP)),
+        _ => (URGENT_MS, (used - share(80)).min(URGENT_CAP)),
+    }
+}
+
+/// Which band of [`vram_keep`] `used` falls in: 0 keeps idle copies for ten
+/// minutes, 1 to 3 let them go ever sooner and more of them (86 % and 92 %
+/// of the budget start 2 and 3). Without a budget, 0.
+pub(crate) fn keep_band(budget: u64, used: u64) -> u8 {
+    if budget == 0 {
+        return 0;
+    }
+    let share = |percent: u64| budget / 100 * percent;
+    if used < keep_line(budget) {
+        0
     } else if used < share(86) {
-        (GENTLE_MS, (used - share(76)).min(GENTLE_CAP))
+        1
     } else if used < share(92) {
-        (ACTIVE_MS, (used - share(78)).min(ACTIVE_CAP))
+        2
     } else {
-        (URGENT_MS, (used - share(80)).min(URGENT_CAP))
+        3
     }
 }
 
@@ -8164,6 +8187,7 @@ impl Meter {
                 heap_buffer_ms = crate::two(picked_ms),
                 "frame"
             );
+            crate::vram::line();
             let native =
                 [0, 1, 2].map(|i| crate::device::NATIVE_COMPUTE[i].load(Ordering::Relaxed));
             let graphics =
@@ -10260,6 +10284,30 @@ mod batch {
         assert_eq!(vram_keep(100 * gib, 88 * gib), (2_000, 384 << 20));
         assert_eq!(vram_keep(100 * gib, 95 * gib), (1_200, 512 << 20));
         assert_eq!(vram_keep(0, 7).0, 5_000);
+    }
+
+    #[test]
+    fn keep_line_is_where_copies_stop_being_kept() {
+        use super::{keep_line, vram_keep};
+        let budget = 11_452u64 << 20;
+        assert_eq!(vram_keep(budget, keep_line(budget) - 1).0, 600_000);
+        assert_eq!(vram_keep(budget, keep_line(budget)).0, 4_000);
+    }
+
+    #[test]
+    fn each_band_has_its_own_keep() {
+        use super::{keep_band, vram_keep};
+        let budget = 11_452u64 << 20;
+        let mut seen = Vec::new();
+        for percent in 0..=100u64 {
+            let used = budget / 100 * percent;
+            let pair = (keep_band(budget, used), vram_keep(budget, used).0);
+            if !seen.contains(&pair) {
+                seen.push(pair);
+            }
+        }
+        assert_eq!(seen.iter().map(|p| p.0).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!(keep_band(0, 7), 0);
     }
 
     #[test]

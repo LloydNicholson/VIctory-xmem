@@ -4106,6 +4106,14 @@ impl State {
                     continue;
                 }
             };
+            // A slot this frame reads whose texture's copy was let go: it
+            // shows nothing until the copy is made again (`crate::vram`).
+            if late
+                && crate::resource::was_let_go(resource)
+                && crate::resource::host_waits(resource)
+            {
+                crate::vram::SLOTS_AFTER_LET_GO.fetch_add(1, Ordering::Relaxed);
+            }
             let texture = phase(&mut measure, 3, || crate::resource::host_resource(resource));
             let title_fills = texture.is_some_and(crate::texture::title_written);
             if !title_fills {
