@@ -190,15 +190,70 @@ pub(crate) fn give_up(address: u64, desc: &[u32; 14]) {
     }
 }
 
+/// Distinct placed textures asked about, and per [`in_place::Miss`] and BC
+/// or not: how many and their texels (first level). Fits are split by
+/// whether a GPU copy wrote them (those keep their host copy).
+struct Misses {
+    seen: std::collections::HashSet<(u64, [u32; 14])>,
+    by: HashMap<(in_place::Miss, bool, bool), (u64, u64)>,
+    logged_ms: u64,
+}
+
+static MISSES: Mutex<Option<Misses>> = Mutex::new(None);
+
+/// Counts a placed texture once by why it is (not) in place; once a minute
+/// logs the table, largest first ("in-place misses").
+fn note_miss(address: u64, desc: &[u32; 14], copied: bool) {
+    let k = key(address, desc);
+    let mut m = MISSES.lock().unwrap_or_else(|e| e.into_inner());
+    let m = m.get_or_insert_with(|| Misses {
+        seen: Default::default(),
+        by: HashMap::new(),
+        logged_ms: crate::host::now_ms(),
+    });
+    if !m.seen.insert(k) {
+        return;
+    }
+    let (why, bc) = in_place::miss(desc);
+    let e = m.by.entry((why, bc, copied)).or_default();
+    e.0 += 1;
+    e.1 += u64::from(desc[4]) * u64::from(desc[6]);
+    let now = crate::host::now_ms();
+    if now.saturating_sub(m.logged_ms) >= 60_000 {
+        m.logged_ms = now;
+        let mut rows: Vec<_> = m.by.iter().collect();
+        rows.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        let table: Vec<String> = rows
+            .iter()
+            .map(|((why, bc, copied), (n, texels))| {
+                format!(
+                    "{why:?}{}{}: {n} ({} Mtexels)",
+                    if *bc { " BC" } else { " not BC" },
+                    if *copied { " GPU-copied" } else { "" },
+                    texels >> 20
+                )
+            })
+            .collect();
+        tracing::info!(
+            target: "victory_gpu::tex_in_place",
+            textures = m.seen.len(),
+            "in-place misses, distinct placed textures since the start by why: {}",
+            table.join("; ")
+        );
+    }
+}
+
 /// The in-place texture for a placed texture, made on first ask.
 pub(crate) fn resource(address: u64, desc: &[u32; 14]) -> Option<ID3D12Resource> {
-    // (Before any lock: most placed textures are `_S` and stop here.)
-    if !on() || address == 0 || !in_place::candidate(desc) {
+    if !on() || address == 0 {
         return None;
     }
+    let candidate = in_place::candidate(desc);
     // Textures the host GPU copied into hold what the copies wrote in their
     // host copies only, not in title memory (`VICTORY_PLACED_COPIED`).
-    if crate::texture::has_copy_origin(address, desc) {
+    let copied = candidate && crate::texture::has_copy_origin(address, desc);
+    note_miss(address, desc, copied);
+    if !candidate || copied {
         return None;
     }
     let k = key(address, desc);

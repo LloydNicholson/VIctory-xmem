@@ -98,6 +98,63 @@ pub fn candidate(desc: &[u32; 14]) -> bool {
         && desc[12] & 0x7 == 0
 }
 
+/// Why a placed texture is not [`candidate`], the first reason in
+/// `candidate`'s order: its kind, then its tiling (the low byte of the
+/// layout word is the console's swizzle mode: Z, S, D, R by mode % 4,
+/// 0 linear), then its format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Miss {
+    /// A candidate.
+    Fits,
+    /// Not a 2D texture (1D, 3D).
+    NotTex2d,
+    /// More than one slice (an array or a cube).
+    Array,
+    /// More than one sample.
+    Multisample,
+    /// Render target, depth or unordered access.
+    Writable,
+    /// Linear tiling.
+    Linear,
+    /// `_Z` tiling (depth-style).
+    Z,
+    /// `_S` tiling.
+    S,
+    /// `_R` tiling.
+    R,
+    /// `_D` tiling other than `SW_4KB_D` / `SW_64KB_D` (256 B, `_T`, `_X`).
+    DOther,
+    /// `SW_4KB_D` / `SW_64KB_D`, but not a BC format.
+    DNotBc,
+}
+
+/// [`Miss`] of a placed texture's description, and whether its format is BC.
+pub fn miss(desc: &[u32; 14]) -> (Miss, bool) {
+    let bc = bc(desc[8]).is_some();
+    let why = if desc[0] != 3 {
+        Miss::NotTex2d
+    } else if desc[7] & 0xffff != 1 {
+        Miss::Array
+    } else if desc[9] > 1 {
+        Miss::Multisample
+    } else if desc[12] & 0x7 != 0 {
+        Miss::Writable
+    } else if matches!(desc[11], 0x106 | 0x10a) {
+        if bc { Miss::Fits } else { Miss::DNotBc }
+    } else {
+        match desc[11] & 0xff {
+            0 => Miss::Linear,
+            mode => match mode % 4 {
+                0 => Miss::Z,
+                1 => Miss::S,
+                2 => Miss::DOther,
+                _ => Miss::R,
+            },
+        }
+    };
+    (why, bc)
+}
+
 /// A DXGI typeless BC format: not one a view can read through.
 pub fn is_typeless_bc(dxgi: u32) -> bool {
     matches!(dxgi, 70 | 73 | 76 | 79 | 82 | 94 | 97)
@@ -156,6 +213,62 @@ mod tests {
             samples: 1,
             layout,
             flags: 0,
+        }
+    }
+
+    /// A placed texture's description words: 2D, one slice, one sample.
+    fn desc(layout: u32, format: u32) -> [u32; 14] {
+        let mut d = [0u32; 14];
+        d[0] = 3;
+        d[4] = 1024;
+        d[6] = 1024;
+        d[7] = 1 | 11 << 16;
+        d[8] = format;
+        d[9] = 1;
+        d[11] = layout;
+        d
+    }
+
+    #[test]
+    fn a_miss_names_the_first_reason() {
+        assert_eq!(miss(&desc(0x10a, 71)), (Miss::Fits, true));
+        assert_eq!(miss(&desc(0x106, 98)), (Miss::Fits, true));
+        assert_eq!(miss(&desc(0x109, 71)), (Miss::S, true));
+        assert_eq!(miss(&desc(0x105, 28)), (Miss::S, false));
+        assert_eq!(miss(&desc(0x10a, 28)), (Miss::DNotBc, false));
+        assert_eq!(miss(&desc(0x100, 71)), (Miss::Linear, true));
+        assert_eq!(miss(&desc(0x108, 71)), (Miss::Z, true));
+        assert_eq!(miss(&desc(0x10b, 71)), (Miss::R, true));
+        assert_eq!(miss(&desc(0x102, 71)), (Miss::DOther, true));
+        assert_eq!(miss(&desc(0x11a, 71)), (Miss::DOther, true));
+        let mut d = desc(0x10a, 71);
+        d[7] = 6 | 11 << 16;
+        assert_eq!(miss(&d), (Miss::Array, true));
+        let mut d = desc(0x109, 71);
+        d[0] = 4;
+        assert_eq!(miss(&d), (Miss::NotTex2d, true));
+        let mut d = desc(0x10a, 71);
+        d[9] = 4;
+        assert_eq!(miss(&d), (Miss::Multisample, true));
+        let mut d = desc(0x10a, 71);
+        d[12] = 1;
+        assert_eq!(miss(&d), (Miss::Writable, true));
+    }
+
+    /// [`miss`] says `Fits` exactly when [`candidate`] takes a texture.
+    #[test]
+    fn a_miss_fits_only_candidates() {
+        for layout in [0, 0x100, 0x102, 0x105, 0x106, 0x108, 0x109, 0x10a, 0x10b, 0x11a] {
+            for format in [10, 28, 70, 71, 77, 83, 95, 98] {
+                for (array, samples, flags, dim) in [(1, 1, 0, 3), (6, 1, 0, 3), (1, 4, 0, 3), (1, 1, 4, 3), (1, 1, 0, 4)] {
+                    let mut d = desc(layout, format);
+                    d[7] = array | 11 << 16;
+                    d[9] = samples;
+                    d[12] = flags;
+                    d[0] = dim;
+                    assert_eq!(miss(&d).0 == Miss::Fits, candidate(&d), "{d:?}");
+                }
+            }
         }
     }
 
