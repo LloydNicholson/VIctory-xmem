@@ -1822,16 +1822,34 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// 238), and the queue was refused from the first world frame on. With
 /// their room kept, the queue stops that much earlier while the world
 /// loads and gets it back as the targets are made.
+#[cfg(any(windows, test))]
+const TARGETS_ROOM_MOST: u64 = 3221225472;
+#[cfg(any(windows, test))]
+const TARGETS_SETTLE_MS: u64 = 20_000;
+/// Minimum host-written render-target footprint before the settle timer may
+/// release the unused reserve: above the ~652 MiB pre-world footprint so load
+/// time stays protected, and below the ~1.0-1.25 GiB Series S 720p in-world
+/// footprint (which never reached `TARGETS_ROOM_MOST / 2` = 1,536 MiB).
+#[cfg(any(windows, test))]
+const TARGETS_SETTLE_FLOOR: u64 = 768 << 20;
+
+#[cfg(any(windows, test))]
+fn targets_room_for(targets: u64, since: u64, now: u64) -> u64 {
+    if targets >= TARGETS_SETTLE_FLOOR && now.saturating_sub(since) >= TARGETS_SETTLE_MS {
+        0
+    } else {
+        TARGETS_ROOM_MOST.saturating_sub(targets)
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    let most = 3221225472;
-    let settle = 20000;
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1]
         .load(Relaxed)
         .saturating_sub(KINDS[1].load(Relaxed));
-    // Once render targets have settled (no >= 64 MiB growth for `settle` ms),
+    // Once render targets have settled (no >= 64 MiB growth for `TARGETS_SETTLE_MS`),
     // return the unused reserve back to the texture budget (Vertex / HotScarlett).
     static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     const STEP: u64 = 64 << 20;
@@ -1846,11 +1864,7 @@ pub(crate) fn targets_room_kept() -> u64 {
     };
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
-    if settle > 0 && targets >= most / 2 && now.saturating_sub(since) >= settle {
-        0
-    } else {
-        most.saturating_sub(targets)
-    }
+    targets_room_for(targets, since, now)
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -4169,6 +4183,26 @@ mod tests {
         // Boundaries: 59 belongs to the preceding family, 66 is unmapped.
         assert_eq!(family(59), 53);
         assert_eq!(family(66), 66);
+    }
+
+    #[test]
+    fn targets_room_settles_at_720p_but_not_pre_world() {
+        const MIB: u64 = 1 << 20;
+        // Pre-world targets (~652 MiB) stay below the settle floor even long after boot.
+        assert_eq!(
+            targets_room_for(652 * MIB, 0, 60_000),
+            TARGETS_ROOM_MOST - 652 * MIB
+        );
+        // Series S 720p in-world targets (~1.0-1.23 GiB) keep the reserve while settling,
+        // then release it once stable for TARGETS_SETTLE_MS.
+        assert_eq!(
+            targets_room_for(1_004 * MIB, 10_000, 29_999),
+            TARGETS_ROOM_MOST - 1_004 * MIB
+        );
+        assert_eq!(targets_room_for(1_004 * MIB, 10_000, 30_000), 0);
+        assert_eq!(targets_room_for(1_260 * MIB, 10_000, 30_000), 0);
+        // 1080p/1440p targets behave the same way.
+        assert_eq!(targets_room_for(2_350 * MIB, 10_000, 30_000), 0);
     }
 
     type Release = extern "system" fn(This) -> u32;
