@@ -5209,16 +5209,35 @@ impl Kin {
 
 /// [`Kin`] of the view `old`, which a slot shows, and `new`.
 /// Whether a slot goes on showing `old` while the texture `new` views
-/// waits to be made and filled ([`keeps`], with the room asked lately and
-/// the picture looked at only when it matters).
+/// waits to be made and filled ([`keeps`], with the room asked only if
+/// [`keep_shown_needs_room`] and the picture looked at only when it matters).
 fn keeps_shown(old: &View, new: &View) -> bool {
-    keeps(kin(old, new), crate::resource::room_lately, || {
-        !kept_same_picture_on() || kept_same_picture(old, new)
+    keeps(
+        kin(old, new),
+        || !keep_shown_needs_room() || crate::resource::room_lately(),
+        || !kept_same_picture_on() || kept_same_picture(old, new),
+    )
+}
+
+/// Whether a waiting slot keeps another texture of the kind only while the
+/// card has room (`resource::room_lately`): off unless
+/// `VICTORY_KEEP_SHOWN_ROOM=1`. Upstream #503: with the texture line at
+/// 86-93 % of the budget the room is refused most of the time, so most
+/// waiting slots showed the neutral texture for a frame or two and then
+/// their own (79-86 % of slots shown after their upload, against 55 % with
+/// the room not asked; RX 7600 XT 8 GB: the flicker went from constant to
+/// occasional). The cost is one more texture alive per waiting slot.
+fn keep_shown_needs_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_KEEP_SHOWN_ROOM").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "descriptors: a waiting slot keeps another texture of the kind only while the card has room (VICTORY_KEEP_SHOWN_ROOM)");
+        on
     })
 }
 
 /// [`keeps_shown`]'s rule: a view of the same texture always; another
-/// that can stand for it while there is room, and one of the same
+/// that can stand for it while `room` says so, and one of the same
 /// description placed elsewhere only if it holds the same picture there
 /// (run u47: a poster blue for a frame, an object blue for three, with
 /// no stand-in at a call to blame; test
