@@ -21,9 +21,10 @@ separate private repository.
 
 - The first run asks for your game folder and writes `run.conf`. You can instead
   set `GAME=/path/to/your/dump` in it.
-- The first `play` prepares every pipeline before the game opens: several
-  minutes and roughly 6 GiB of cache (empirical). If interrupted, run `play`
-  again to resume.
+- The first `play` opens the game once to learn its pipelines: it presses
+  Enter by itself, closes, prepares them all and opens again. Leave it alone
+  until then: several minutes and roughly 8 GiB of cache (empirical). If
+  interrupted, run `play` again to resume.
 - With `VICTORY_WARM=0`, the game opens at once and builds pipelines at first
   use: missing geometry and stutter at first, improving as the cache fills.
 
@@ -40,7 +41,9 @@ The full tool and `pkg-config` lists are in [docs/BUILD.md](docs/BUILD.md).
 `setup.sh` fetches and builds Mesa, vkd3d-proton, a patched Wine server (unless
 Proton is used), the Windows SDK and VIctory itself. `./setup.sh fsr4` is the
 optional FSR 4 step. `build.sh` builds the Windows target; `update.sh` merges
-the latest `origin/main` and rebuilds.
+the latest `origin/main` and rebuilds. Before merging, it backs up the title's
+saves and settings to `saves-backup/` in this checkout, keeping the newest 10
+per data directory.
 
 See [docs/BUILD.md](docs/BUILD.md) for versions, required packages and the
 single-step rebuild commands.
@@ -57,6 +60,27 @@ The launcher warns when GPU-accessible memory (GTT) is below 10240 MiB.
 `KEEP_FREE` leaves 8192 MiB of RAM to the system by default, or 2048 MiB on
 hosts with 18 GiB or less. Below 12288 MiB available for the game, it may swap
 and stutter. A `systemd-inhibit sleep:idle` lock is held while the game runs.
+
+### 16 GB of RAM
+
+The title allocates a fixed amount of memory at start: about 12 GB on Series X
+and 7.8 GB on Series S, the same on every preset. Here it is pinned RAM unless
+it is paged to the card, so presets lower detail and card memory but not this.
+It fits in 16 GB, but tightly:
+
+- Raise the GPU's memory limit: `amdgpu.gttsize=11264 ttm.pages_limit=3145728`
+  on the kernel command line (the launcher warns below 10240 MiB).
+- Close what you can. Browsers and launchers come out of the same RAM.
+- **Series S is the more stable choice**: it fits with room to spare. It uses
+  the title's own upscaler and 1920x1080 output by default. Larger outputs stop
+  it while it starts, and render scales above 2/3 once gameplay starts.
+- **Series X needs `VICTORY_TILE_HEAP_MB=3977`.** Its streaming heap is
+  6236 MiB against Series S's 3977 MiB, and the title fills it once the world
+  loads. With Series S's size Series X fits, but it is still tighter and slower
+  than Series S, and it may stream more than the smaller heap holds. It is the
+  only profile with FSR 4 output and frame generation.
+- Frame generation and ray tracing add to memory use: turn them off first when
+  it is too tight.
 
 ## Configuration
 
@@ -76,6 +100,7 @@ Precedence, from lowest to highest:
 3. `NAME=value` arguments after the mode
 
 `F1` opens the in-game menu. It is on by default; `VICTORY_MENU=0` disables it.
+In it, `F10` saves and restarts the game.
 The menu edits `run.conf` directly, keeps comments and unknown lines, and saves
 at once. Changes apply at the next start, except `VICTORY_PANEL`, which applies
 immediately. Choosing a preset writes its name and clears explicit overrides
@@ -92,11 +117,11 @@ existing `local/menu.conf` is migrated once, with a backup at
 |---|---|---|
 | `CONSOLE` | `series-x` | `series-x` or `series-s` |
 | `VICTORY_PRESET` | unset | `potato`, `low`, `medium`, `high`, `ultra` |
-| `VICTORY_OUTPUT` | `2560x1440` | Output size; with FSR 4, 3840x2160 unless set |
+| `VICTORY_OUTPUT` | `2560x1440` | Output size; with FSR 4, 3840x2160 unless set; Series S: 1920x1080 unless set, and no larger ([#66](https://github.com/lobomfz/VIctory-xmem/issues/66)) |
 | `VICTORY_FULLSCREEN` | unset | `1`: borderless fullscreen |
 | `VICTORY_FRAME_INTERVAL_MS` | unset | 16.667 is 60 fps, 33.333 is 30 fps, 0 is no wait |
-| `VICTORY_FSR_4K` | unset | FSR 4 to the output size; requires `CONSOLE=series-x` and `./setup.sh fsr4` |
-| `VICTORY_FIDELITYFX_FRAMEGEN` | unset | AMD frame generation over FSR 4 |
+| `VICTORY_FSR_4K` | unset | FSR 4 (or FSR 3.1 fallback on RDNA 2/3) to the output size; requires `CONSOLE=series-x` and `./setup.sh fsr4` |
+| `VICTORY_FIDELITYFX_FRAMEGEN` | unset | AMD frame generation over FSR 4 (or FSR 3.1 fallback on RDNA 2/3); `4`: experimental ML frame generation (FSR FG 4.x from the driver, direct path only; RDNA 4, run `./setup.sh win11` once for a Windows 11 prefix, and an amdxc64.dll shim with MLFG support from GE-Proton 11, Proton-EM 10.0-33+ or proton-cachyos (`./setup.sh fsr4` picks it); without it, falls back to the built-in 3.x generator on the direct path, never the proxy) |
 | `VICTORY_BVH_BUILDER` | `1` | `0`: no ray tracing |
 | `VICTORY_CARD_PULL` | unset | `0`: CPU reads GPU memory; `1`: GPU copies; unset auto |
 | `VICTORY_PANEL` | `full` | `full`, `compact`, `fps`, `off`; `F3` hides, `Shift+F3` steps |
@@ -109,7 +134,7 @@ existing `local/menu.conf` is migrated once, with a backup at
 
 The full reference, including ranges, defaults and diagnostics-only switches, is
 in [docs/SETTINGS.md](docs/SETTINGS.md). `run.conf.default` is the source for
-the menu and descriptions.
+the menu: its sections, names and descriptions.
 
 ## Presets
 
@@ -168,6 +193,7 @@ mouse-lock keys, DualSense/DualShock details and controller settings are in
 `rt` runs with ray tracing on, `nort` with it off. `VICTORY_BENCH_MINUTES` sets
 the length: 1 to 240, default 5. The run uses Series X, FSR 4 Quality to
 3840x2160, no frame generation, intro skipped and the full panel.
+The `F1` menu's benchmark rows start the same run.
 
 Enter (and the first controller's A) is pressed once a second from 5 to 65
 seconds. The game closes after the requested time. For runs of 2 minutes or

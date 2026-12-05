@@ -45,6 +45,8 @@ A connected controller works, as does the keyboard while the window has focus.
 ### DualSense (`VICTORY_DUALSENSE=1`)
 
 - Light bar, adaptive triggers and actuator haptics, as sent by the PS5 build.
+- Two PS5-only behaviours are ported: the R2 throttle notch in vehicles, and
+  how a single rumble strength is split between the two motors.
 - Rumble adds to the haptics.
 - Light bar and trigger output goes through `/dev/hidrawN`, which **must be
   writable by you** (Steam's udev rules do this).

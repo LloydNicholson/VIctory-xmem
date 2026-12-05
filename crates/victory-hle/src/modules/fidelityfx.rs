@@ -238,6 +238,7 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     let (host, version) = load(dir)?;
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
+    victory_gpu::external::set_upscaler_version(version.clone());
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
     Ok(())
 }
@@ -339,6 +340,7 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
         ));
     }
     let mut available = Vec::new();
+    let mut fallback_3_1 = None;
     for (id, name) in ids.into_iter().zip(names).take(count as usize) {
         if !name.is_null() {
             // SAFETY: NUL-terminated name owned by the SDK.
@@ -348,8 +350,14 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             if is_fsr_4_1(&name) {
                 return Ok((id, name));
             }
+            if name.starts_with("3.1.") {
+                fallback_3_1 = Some((id, name.clone()));
+            }
             available.push(name);
         }
+    }
+    if let Some(provider) = fallback_3_1 {
+        return Ok(provider);
     }
     Err(format!(
         "no FSR 4.1 provider for this adapter (available: {})",
@@ -390,10 +398,67 @@ fn host_state(state: u32) -> Option<u32> {
     })
 }
 
+/// The upscaler's own exposure, a creation flag the title sets.
+const AUTO_EXPOSURE: u32 = 0x20;
+
+/// `VICTORY_FSR_AUTO_EXPOSURE=0`: the host's upscaler is made without its own
+/// exposure, which the title asks for. FSR 4's INT8 build (RDNA 3) works its
+/// input out with it and the shade comes out at about half its brightness;
+/// without it, at 1 (or the pre-exposure below), it comes out at 80-90%.
+fn without_auto_exposure() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let set = std::env::var("VICTORY_FSR_AUTO_EXPOSURE").unwrap_or_default();
+        match set.trim() {
+            "0" => {
+                tracing::info!("FidelityFX: the upscaler is made without its own exposure");
+                true
+            }
+            "" | "1" => false,
+            other => {
+                tracing::warn!(
+                    value = other,
+                    "VICTORY_FSR_AUTO_EXPOSURE ignored: only 0 turns the upscaler's own exposure off"
+                );
+                false
+            }
+        }
+    })
+}
+
+/// `VICTORY_FSR_PRE_EXPOSURE=<value>`: the pre-exposure every upscaling
+/// tells the host, in place of the title's (it sends 1). The upscaler divides its
+/// input by it and multiplies its output by it again, so the picture keeps
+/// its level; below 1 it works on brighter values, which FSR 4's INT8 build
+/// keeps more of in the shade (0.25 with `VICTORY_FSR_AUTO_EXPOSURE=0`: the
+/// shade as without FSR).
+fn pre_exposure() -> Option<f32> {
+    static PRE: OnceLock<Option<f32>> = OnceLock::new();
+    *PRE.get_or_init(|| {
+        let set = std::env::var("VICTORY_FSR_PRE_EXPOSURE").unwrap_or_default();
+        let set = set.trim();
+        if set.is_empty() {
+            return None;
+        }
+        let pre = set
+            .parse::<f32>()
+            .ok()
+            .filter(|pre| pre.is_finite() && *pre > 0.0);
+        match pre {
+            Some(pre) => tracing::info!(pre, "FidelityFX: pre-exposure set"),
+            None => tracing::warn!(
+                value = set,
+                "VICTORY_FSR_PRE_EXPOSURE ignored: it takes a number above 0 (0 does not turn it off); the title's own is kept"
+            ),
+        }
+        pre
+    })
+}
+
 extern "C" fn ffxCreateContext(
     context: *mut *mut c_void,
     desc: *mut Header,
-    memory: *const c_void,
+    _memory: *const c_void,
 ) -> u32 {
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
@@ -413,6 +478,9 @@ extern "C" fn ffxCreateContext(
     }
     // SAFETY: an upscaler description, by its type.
     let mut upscale = Box::new(unsafe { desc.cast::<CreateUpscale>().read() });
+    if without_auto_exposure() {
+        upscale.flags &= !AUTO_EXPOSURE;
+    }
     let mut backend = Box::new(Backend {
         header: Header {
             kind: HOST_BACKEND,
@@ -430,7 +498,7 @@ extern "C" fn ffxCreateContext(
     });
     backend.header.next = &raw mut requested.header;
     // SAFETY: a PC chain; the title's later descriptions live for the call.
-    let code = unsafe { (host.create)(context, &mut upscale.header, memory) };
+    let code = unsafe { (host.create)(context, &mut upscale.header, null()) };
     if code != OK {
         tracing::error!(code, render = ?upscale.max_render, output = ?upscale.max_output, flags = format_args!("{:#x}", upscale.flags), "FidelityFX: the host refused the title's upscaler");
         return code;
@@ -450,7 +518,9 @@ extern "C" fn ffxCreateContext(
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
     if query_code != OK
         || version.id != host.provider_id
-        || !name.as_deref().is_some_and(is_fsr_4_1)
+        || !name
+            .as_deref()
+            .is_some_and(|n| is_fsr_4_1(n) || n.starts_with("3.1."))
     {
         tracing::warn!(
             query_code,
@@ -458,7 +528,7 @@ extern "C" fn ffxCreateContext(
             "FidelityFX created a different provider than the requested 4.1"
         );
         // SAFETY: the PC provider just created the context with this allocator.
-        unsafe { (host.destroy)(context, memory) };
+        unsafe { (host.destroy)(context, null()) };
         return NO_PROVIDER;
     }
     // SAFETY: a successful SDK creation wrote an opaque context into this slot.
@@ -485,7 +555,7 @@ extern "C" fn ffxCreateContext(
     OK
 }
 
-extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+extern "C" fn ffxDestroyContext(context: *mut *mut c_void, _memory: *const c_void) -> u32 {
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
@@ -507,7 +577,7 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     // The guest releases a context after submitting its frames. The host
     // may still be executing their lists, even after guest Execute returns.
     victory_gpu::external::finish_submitted();
-    let code = unsafe { (host.destroy)(context, memory) };
+    let code = unsafe { (host.destroy)(context, null()) };
     if code == OK {
         *live = false;
         let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -704,6 +774,9 @@ fn record_dispatch(
         unsafe { t.GetDesc() }.Format.0
     }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
     dispatch.list = list.commands().as_raw();
+    if let Some(pre) = pre_exposure() {
+        dispatch.settings[3] = pre.to_bits();
+    }
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
@@ -716,6 +789,8 @@ fn record_dispatch(
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
+                pre_exposure = f32::from_bits(dispatch.settings[3]),
+                flags = format_args!("{:#x}", ctx.creation.description.flags),
                 "FidelityFX 4 recorded the title's temporal dispatch");
         });
     } else {

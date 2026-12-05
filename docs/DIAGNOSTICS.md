@@ -37,8 +37,40 @@ time.
   presents.
 - At 60 Hz with one generated frame per rendered frame, the target render
   interval is about 33.3 ms.
-- With `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1`, the `stats: fg_direct` log line
-  counts presents and shows where real frames landed.
+- With `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1` or `=4`, the `stats: fg_direct`
+  log line counts presents and shows where real frames landed; `pose` and
+  `no_pose` count frames with and without a camera pose while the ML generator
+  is live (0 otherwise).
+
+### Guest-memory latency benchmark
+
+Run the ignored GPU test with the Windows-target test runner and a Windows
+SDK DXC. Under Wine, use the same patched vkd3d-proton and RADV as the game.
+
+```sh
+PKG=victory-gpu ./build.sh test --lib host::rtbench::bench_title_memory_reads -- --ignored --nocapture > guest-reads.log
+grep '^{"benchmark":"rt_guest_reads"' guest-reads.log > guest-reads.jsonl
+```
+
+On Windows, use `cargo test --release -p victory-gpu --lib
+ host::rtbench::bench_title_memory_reads -- --ignored --nocapture`.
+
+The test uses the same deterministic node bytes and verifies the entire
+output against the first case at each depth. It compares uniform and
+nonuniform descriptor access, a root SRV without a directory lookup, and
+device-local versus CPU-visible L0 allocations. Verify the actual heap
+placement in a driver trace. The directory remains device-local on both
+runs. Each timing row contains GPU timestamp milliseconds and elapsed host
+milliseconds for recording, submitting and waiting. These intervals
+overlap. The output validation pass is outside the timing samples.
+A `not_run` record indicates that the GPU or DXC was unavailable.
+
+For a gameplay baseline, record the exact revision, driver, GPU, Series X
+profile, native render and output sizes, RT/FG state, cache state and save
+or route. Use an instrumentation-off run for frame times and a separate
+diagnostics run for timing attribution. `VICTORY_BENCH=rt` is the PortWatch
+comparison preset with FSR at 4K output. Use `play` with verified internal
+resolution for native comparisons.
 
 ### Native graphics and shader passes
 
@@ -49,6 +81,11 @@ fixed procedural triangles with 3 vertices, 1 primitive and connectivity 0,1,2.
 Shader cache keys include `VICTORY_SHADER_OPT`. When comparing `63` with `191`,
 use the same capture with warm pipelines and check both the image and the GPU
 frame time.
+
+### Compare BVH arena update batching
+
+The arena update prelude batches independent page updates by default.
+Set `VICTORY_BVH_ARENA_BATCH=0` to restore one UAV barrier per update.
 
 ### Compare an Xbox frame with a VIctory recording
 
