@@ -92,6 +92,8 @@ struct Last {
     hash: Option<Digest>,
     /// The fingerprint of the bytes `hash` is of ([`print_of`]); 0: none.
     print: u64,
+    /// [`prefix_hashes`] of the same read.
+    prefixes: [(u32, u128); 4],
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
@@ -396,6 +398,22 @@ fn copy_origin(address: u64, desc: &[u32; 14]) -> Option<(TextureCopy, u32)> {
 
 pub(crate) fn has_copy_origin(address: u64, desc: &[u32; 14]) -> bool {
     crate::resource::placed_copied() && copy_origin(address, desc).is_some()
+}
+
+/// [`has_copy_origin`] without waiting: `None` if another thread holds the
+/// table.
+pub(crate) fn has_copy_origin_now(address: u64, desc: &[u32; 14]) -> Option<bool> {
+    if !crate::resource::placed_copied() {
+        return Some(false);
+    }
+    let map = match COPY_ORIGINS.try_lock() {
+        Ok(map) => map,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(map.as_ref().and_then(|m| m.get(&address)).is_some_and(|(_, source_desc, source)| {
+        source.upgrade().is_some() && crate::resource::twin_levels(desc, source_desc).is_some()
+    }))
 }
 
 /// A sampled placed view. The original host copy is looked up again at
@@ -1769,6 +1787,7 @@ impl Staging {
             None
         };
         last.print = 0;
+        last.prefixes = Default::default();
         last.partial = None;
         if dirty != 0 {
             if dirty.count_ones() < self.footprints.len() as u32 {
@@ -1797,16 +1816,23 @@ impl Staging {
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`], [`held_print`]).
     fn note_held(&self) {
-        let (hash, print) = {
+        let (hash, print, prefixes) = {
             let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-            (last.hash, last.print)
+            (last.hash, last.print, last.prefixes)
         };
+        if let Some(hash) = hash {
+            crate::descriptor::host::upload_after_at_once(
+                std::sync::Arc::as_ptr(&self.holds) as usize,
+                hash,
+            );
+        }
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) =
             hash.map(|hash| crate::resource::Held {
                 first: self.first,
                 bytes: self.read as u64,
                 hash,
                 print,
+                prefixes,
             });
     }
 
@@ -1951,6 +1977,7 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 last.print = print_of(read, Some(hash)).0;
+                last.prefixes = prefix_hashes(&self.layout, self.first, read);
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }
@@ -1978,6 +2005,7 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 last.print = print_of(tiled, Some(hash)).0;
+                last.prefixes = prefix_hashes(&self.layout, self.first, tiled);
                 found_blind();
                 self.detile(tiled);
                 #[cfg(feature = "diagnostics")]
@@ -2001,6 +2029,7 @@ impl Staging {
         }
         last.hash = Some(hash);
         last.print = print_of(tiled, Some(hash)).0;
+        last.prefixes = prefix_hashes(&self.layout, self.first, tiled);
         found_blind();
         self.detile(tiled);
         #[cfg(feature = "diagnostics")]
@@ -2093,6 +2122,12 @@ pub(crate) fn fingerprint_blank(at: u64, len: u64) -> (u64, bool) {
         let _ = crate::inplace::texture_stamp(at as usize, at.saturating_add(len) as usize);
         crate::inplace::follow_texture(at as usize, at.saturating_add(len) as usize, false);
     }
+    window_print(at, len)
+}
+
+/// [`fingerprint_blank`]'s look alone, without telling the in-place
+/// textures (whose locks a caller holding descriptor slots must not take).
+pub(crate) fn window_print(at: u64, len: u64) -> (u64, bool) {
     const WINDOW: usize = 16 << 10;
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2285,10 +2320,422 @@ pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
     ))
 }
 
+/// Hashes of the bytes the levels after `first` take from the start of
+/// `read` (title memory from its start): up to four, the next smaller level
+/// first. Only while the at-call stand-in is looked at (they cost about a
+/// third of the read's hash more).
+fn prefix_hashes(
+    layout: &victory_formats::texture::Layout,
+    first: u32,
+    read: &[u8],
+) -> [(u32, u128); 4] {
+    if !crate::records::stand_at_call_on() {
+        return [(0, 0); 4];
+    }
+    prefix_hashes_of(layout, first, read)
+}
+
+/// [`prefix_hashes`] whether or not the stand-in at a call is on.
+fn prefix_hashes_of(
+    layout: &victory_formats::texture::Layout,
+    first: u32,
+    read: &[u8],
+) -> [(u32, u128); 4] {
+    let mut out = [(0, 0); 4];
+    let mut n = 0;
+    for level in first + 1..first + 5 {
+        let from = crate::resource::read_from(layout, level);
+        if from != level {
+            break;
+        }
+        let bytes = layout.bytes_from(level) as usize;
+        if bytes == 0 || bytes >= read.len() {
+            break;
+        }
+        out[n] = (level, digest(&read[..bytes]).0);
+        n += 1;
+    }
+    out
+}
+
+/// Whether the levels from `first` on of `resource`'s host copy still hold
+/// what title memory holds there, by [`prefix_hashes`]: 0 yes; 1 no host
+/// copy or nothing held; 2 the copy begins at `first` (only the whole look
+/// can tell); 3 no hash for that level; 4 memory there changed; 5 memory
+/// not readable.
+pub(crate) fn levels_unchanged(resource: This, first: u32) -> u8 {
+    let Some(copy) = crate::resource::made_copy(resource) else {
+        return 1;
+    };
+    let Some(held) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return 1;
+    };
+    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
+        return 5;
+    };
+    let Some(layout) = crate::resource::texture_layout(&desc) else {
+        return 5;
+    };
+    let layout = &layout.planes[0].layout;
+    let level = crate::resource::read_from(layout, first);
+    if level <= held.first {
+        return 2;
+    }
+    let Some(&(_, hash)) = held.prefixes.iter().find(|p| p.0 == level) else {
+        return 3;
+    };
+    let size = layout.bytes_from(level) as usize;
+    if crate::um::touches_card(memory as usize, size) {
+        return 5;
+    }
+    with_read(size, |read| {
+        let got = crate::host::read_there(memory, read);
+        if got != size {
+            5
+        } else if digest(read).0 == hash {
+            0
+        } else {
+            4
+        }
+    })
+}
+
+/// Whether the title memory at `new` (a placement of a texture laid out as
+/// `old`) holds the picture `old`'s host copy was filled from: the same
+/// picture placed elsewhere, so that `old`'s copy may stand in for it.
+/// Compares only the smallest levels [`prefix_hashes`] kept (kilobytes),
+/// or the whole of a small texture; `take` is asked for the bytes first
+/// (run u38 read whole textures here and spent the frame's budget). The
+/// memory is read at its address, so a placement with no texture made yet
+/// is looked at too (u38: most turned away as "unreadable" were those).
+/// 0 the same; 1 `old` has no copy or nothing held; 2 no hash of small
+/// levels and too big to read whole; 3 other bytes (another texture of the
+/// same kind: run u37 showed a face blue for a frame); 4 the memory touches
+/// the card; 5 read short; 6 over the budget; 7 `old`'s layout unknown; 10
+/// the smallest levels the same but the levels the stand-in shows (from
+/// `first`, the old view's) not; 11 no way to look at those (no
+/// fingerprint kept). Run u45: the smallest levels alone let in textures
+/// whose shown levels were another picture's (a plate striped for a frame).
+pub(crate) fn holds_same_picture(
+    old: This,
+    new: u64,
+    first: u32,
+    take: impl FnOnce(u64) -> bool,
+) -> u8 {
+    let Some(copy) = crate::resource::made_copy(old) else {
+        return 1;
+    };
+    let Some(held) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return 1;
+    };
+    let Some((_, desc)) = crate::resource::texture_memory(old) else {
+        return 7;
+    };
+    let Some(layout) = crate::resource::texture_layout(&desc) else {
+        return 7;
+    };
+    same_picture_at(&held, &layout.planes[0].layout, new, first, take)
+}
+
+/// [`holds_same_picture`] without waiting for a lock, for callers that hold
+/// descriptor slot locks (the texture pass keeping a slot's old view):
+/// `None` if a lock was taken.
+pub(crate) fn holds_same_picture_now(
+    old: This,
+    new: u64,
+    first: u32,
+    take: impl FnOnce(u64) -> bool,
+) -> Option<u8> {
+    let Some(copy) = crate::resource::made_copy_now(old)? else {
+        return Some(1);
+    };
+    let held = match copy.holds.try_lock() {
+        Ok(held) => *held,
+        Err(std::sync::TryLockError::Poisoned(e)) => *e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let Some(held) = held else {
+        return Some(1);
+    };
+    let Some((_, desc)) = crate::resource::texture_memory(old) else {
+        return Some(7);
+    };
+    let Some(layout) = crate::resource::texture_layout(&desc) else {
+        return Some(7);
+    };
+    Some(same_picture_at(&held, &layout.planes[0].layout, new, first, take))
+}
+
+/// Textures up to this many bytes are read whole by the looks that let a
+/// copy stand in ([`same_picture_at`], [`cheap_current_at`]); larger ones
+/// by the fingerprint of three 16 KiB windows, which misses a change
+/// elsewhere (runs u46-u47: a 512x512 normal map's copy stood in out of
+/// date; tests `stand_in_look_tests`).
+const WHOLE_LOOK: u64 = 512 << 10;
+
+/// [`holds_same_picture`]'s look, given what the old copy holds (`held`,
+/// laid out as `layout`) and the new place's address.
+fn same_picture_at(
+    held: &crate::resource::Held,
+    layout: &victory_formats::texture::Layout,
+    new: u64,
+    first: u32,
+    take: impl FnOnce(u64) -> bool,
+) -> u8 {
+    const WHOLE: u64 = 256 << 10;
+    let (size, hash) = match held.prefixes.iter().filter(|p| p.0 != 0).last() {
+        Some(&(level, hash)) => (layout.bytes_from(level), hash),
+        None if held.bytes <= WHOLE => (held.bytes, held.hash.0),
+        None => return 2,
+    };
+    // The levels the stand-in shows, and how to look at them: the hash of
+    // their bytes where one was kept, else the whole copy (read whole when
+    // small, by the fingerprint of three windows otherwise).
+    const WINDOW: u64 = 16 << 10;
+    let shown = crate::resource::read_from(layout, first).max(held.first);
+    let shown_hash = held
+        .prefixes
+        .iter()
+        .find(|p| p.0 != 0 && p.0 == shown && shown > held.first)
+        .map(|p| (layout.bytes_from(p.0), p.1));
+    let shown_bytes = match shown_hash {
+        Some((bytes, _)) if bytes == size => 0,
+        Some((bytes, _)) => bytes,
+        None if held.bytes == size => 0,
+        None if held.bytes <= WHOLE_LOOK => held.bytes,
+        None if held.print == 0 => return 11,
+        None => 3 * WINDOW,
+    };
+    let size = size as usize;
+    let span = (held.bytes as usize).max(size);
+    if size == 0 || new == 0 || crate::um::touches_card(new as usize, span) {
+        return 4;
+    }
+    if !take(size as u64 + shown_bytes) {
+        return 6;
+    }
+    let small = with_read(size, |read| {
+        let got = crate::host::read_there(new as *const u8, read);
+        if got != size {
+            5
+        } else if digest(read).0 == hash && !all_zero(read) {
+            // All zeros (levels not streamed in yet) prove nothing.
+            0
+        } else {
+            3
+        }
+    });
+    if small != 0 || shown_bytes == 0 {
+        return small;
+    }
+    match shown_hash {
+        Some((bytes, hash)) => with_read(bytes as usize, |read| {
+            if crate::host::read_there(new as *const u8, read) != read.len() {
+                5
+            } else if digest(read).0 == hash && !all_zero(read) {
+                0
+            } else {
+                10
+            }
+        }),
+        None if held.bytes <= WHOLE_LOOK => with_read(held.bytes as usize, |read| {
+            if crate::host::read_there(new as *const u8, read) != read.len() {
+                5
+            } else if digest(read) == held.hash && !all_zero(read) {
+                0
+            } else {
+                10
+            }
+        }),
+        None => {
+            let (print, blank) = window_print(new, held.bytes);
+            if print == held.print && !blank { 0 } else { 10 }
+        }
+    }
+}
+
+/// Logging run u45: [`holds_same_picture`] read whole. Whether the title
+/// memory at `new` holds all of what `old`'s host copy holds, not only its
+/// smallest levels: (0 the same; 1 no copy or nothing held; 3 other bytes;
+/// 4 the memory touches the card; 5 read short; 7 layout unknown; 8 other
+/// bytes and all zero there, the largest matching level of the copy's
+/// smaller-level hashes or `u32::MAX`). Run u44 showed garbage on a face
+/// for two frames after a same-picture stand-in. Also the level the
+/// stand-in shows from (`first` the old view's), `u32::MAX` if unknown.
+pub(crate) fn whole_same_picture(old: This, new: u64, first: u32) -> (u8, u32, u32) {
+    let Some(copy) = crate::resource::made_copy(old) else {
+        return (1, u32::MAX, u32::MAX);
+    };
+    let Some(held) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return (1, u32::MAX, u32::MAX);
+    };
+    let Some((_, desc)) = crate::resource::texture_memory(old) else {
+        return (7, u32::MAX, u32::MAX);
+    };
+    let Some(layout) = crate::resource::texture_layout(&desc) else {
+        return (7, u32::MAX, u32::MAX);
+    };
+    let layout = &layout.planes[0].layout;
+    let shown = crate::resource::read_from(layout, first).max(held.first);
+    let size = held.bytes as usize;
+    if size == 0 || new == 0 || crate::um::touches_card(new as usize, size) {
+        return (4, u32::MAX, shown);
+    }
+    with_read(size, |read| {
+        if crate::host::read_there(new as *const u8, read) != size {
+            return (5, u32::MAX, shown);
+        }
+        if digest(read) == held.hash {
+            return (0, held.first, shown);
+        }
+        let matched = held
+            .prefixes
+            .iter()
+            .filter(|p| p.0 != 0)
+            .find(|&&(level, hash)| {
+                let bytes = layout.bytes_from(level) as usize;
+                bytes <= read.len() && digest(&read[..bytes]).0 == hash
+            })
+            .map_or(u32::MAX, |p| p.0);
+        (if all_zero(read) { 8 } else { 3 }, matched, shown)
+    })
+}
+
+/// Logging run u47: the bytes from the start of `old`'s memory that the
+/// levels a stand-in of it shows take (from `first`, the old view's, or
+/// the copy's first if later), if its copy holds anything.
+pub(crate) fn shown_span(old: This, first: u32) -> Option<u64> {
+    let copy = crate::resource::made_copy(old)?;
+    let held = (*copy.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let (_, desc) = crate::resource::texture_memory(old)?;
+    let layout = crate::resource::texture_layout(&desc)?;
+    let layout = &layout.planes[0].layout;
+    let shown = crate::resource::read_from(layout, first).max(held.first);
+    Some(layout.bytes_from(shown)).filter(|&b| b != 0)
+}
+
+/// Bytes [`whole_same_picture`] reads for `old`.
+pub(crate) fn held_bytes(old: This) -> u64 {
+    crate::resource::made_copy(old)
+        .and_then(|copy| *copy.holds.lock().unwrap_or_else(|e| e.into_inner()))
+        .map_or(0, |held| held.bytes)
+}
+
+/// Whether `resource`'s host copy still holds what title memory holds for
+/// the levels from `first` on, by a cheap look instead of reading it all
+/// (run u39/u40: camera cuts ran out of the frame's read budget, mostly on
+/// textures the old view showed whole): the hash of its smallest levels
+/// ([`prefix_hashes`]) and the fingerprint of three 16 KiB windows of the
+/// whole ([`print_of`], `Held::print`); a texture of 48 KiB or less is read
+/// whole. Reused memory (another texture there) shows in both; a few bytes
+/// of a larger level written outside the windows would not. `take` is asked
+/// for the bytes first. 0 current; 1 no copy or nothing held; 2 the copy
+/// lacks those levels; 3 memory touches the card; 4 smallest levels
+/// changed; 5 windows (or the whole small texture) changed; 6 no
+/// fingerprint kept; 7 all zero there (proves nothing); 8 over the budget.
+pub(crate) fn cheap_current(resource: This, first: u32, take: impl FnOnce(u64) -> bool) -> u8 {
+    let Some(copy) = crate::resource::made_copy(resource) else {
+        return 1;
+    };
+    let Some(held) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return 1;
+    };
+    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
+        return 1;
+    };
+    let Some(layout) = crate::resource::texture_layout(&desc) else {
+        return 1;
+    };
+    cheap_current_at(&held, &layout.planes[0].layout, copy.base, first, memory as u64, take)
+}
+
+/// [`cheap_current`]'s look, given what the copy holds (`held`, laid out as
+/// `layout`, made from level `base`) and title memory's address.
+fn cheap_current_at(
+    held: &crate::resource::Held,
+    layout: &victory_formats::texture::Layout,
+    base: u32,
+    first: u32,
+    memory: u64,
+    take: impl FnOnce(u64) -> bool,
+) -> u8 {
+    const WINDOW: u64 = 16 << 10;
+    let memory = memory as *const u8;
+    if held.first > crate::resource::read_from(layout, first).max(base) {
+        return 2;
+    }
+    let size = held.bytes;
+    if size == 0 || crate::um::touches_card(memory as usize, size as usize) {
+        return 3;
+    }
+    if size <= WHOLE_LOOK {
+        if !take(size) {
+            return 8;
+        }
+        return with_read(size as usize, |read| {
+            if crate::host::read_there(memory, read) != read.len() || digest(read) != held.hash {
+                5
+            } else if all_zero(read) {
+                7
+            } else {
+                0
+            }
+        });
+    }
+    if held.print == 0 {
+        return 6;
+    }
+    let small = held.prefixes.iter().filter(|p| p.0 != 0).last().copied();
+    let small_bytes = small.map_or(0, |(level, _)| layout.bytes_from(level));
+    if !take(small_bytes + 3 * WINDOW) {
+        return 8;
+    }
+    if let Some((_, hash)) = small {
+        let changed = with_read(small_bytes as usize, |read| {
+            crate::host::read_there(memory, read) != read.len() || digest(read).0 != hash
+        });
+        if changed {
+            return 4;
+        }
+    }
+    let (print, blank) = window_print(memory as u64, size);
+    if blank {
+        7
+    } else if print == held.print {
+        0
+    } else {
+        5
+    }
+}
+
+/// The bytes [`levels_unchanged`] reads for the levels from `first` on.
+pub(crate) fn levels_bytes(resource: This, first: u32) -> u64 {
+    let Some((_, desc)) = crate::resource::texture_memory(resource) else {
+        return 0;
+    };
+    let Some(layout) = crate::resource::texture_layout(&desc) else {
+        return 0;
+    };
+    let layout = &layout.planes[0].layout;
+    layout.bytes_from(crate::resource::read_from(layout, first))
+}
+
 pub(crate) fn is_staged(resource: This) -> bool {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref()
         .is_some_and(|map| map.contains_key(&(resource as usize)))
+}
+
+/// [`is_staged`] without waiting: `None` if the map is busy (logging run
+/// u45 asks under the descriptor calls' locks, and the staging holds the
+/// map while it looks up resources).
+pub(crate) fn is_staged_now(resource: This) -> Option<bool> {
+    let map = match STAGING.try_lock() {
+        Ok(map) => map,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize))))
 }
 
 /// The bytes of a title texture's memory, and whether all of it is mapped,
@@ -2556,6 +3003,140 @@ fn staging(
     });
     map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+/// The looks that let one texture's copy stand in for another (runs
+/// u37-u47 showed faces, a door plate and a poster in the wrong picture for
+/// a frame or three). Title memory here is our own bytes.
+#[cfg(test)]
+mod stand_in_look_tests {
+    use super::*;
+    use victory_formats::texture::Layout;
+
+    /// A square texture with all its levels, laid out as the console does
+    /// (as the test of slots due again in `descriptor::host` describes one).
+    fn layout(width: u32, format: u32, levels: u32) -> Layout {
+        let words: [u32; 14] = [
+            3, 0, 0, 0, width, 0, width, levels << 16 | 1, format, 1, 0, 0x105, 0, 0,
+        ];
+        // SAFETY: fourteen words are a resource description (56 bytes,
+        // plain numbers).
+        let desc: crate::resource::ResourceDesc = unsafe { std::mem::transmute(words) };
+        crate::resource::texture_layout(&desc)
+            .expect("a console layout")
+            .planes[0]
+            .layout
+            .clone()
+    }
+
+    /// Bytes that look like nothing else.
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    /// What a host copy filled from `memory`, from level `first` on, holds.
+    fn held_of(layout: &Layout, first: u32, memory: &[u8]) -> crate::resource::Held {
+        let bytes = &memory[..layout.bytes_from(first) as usize];
+        crate::resource::Held {
+            first,
+            bytes: bytes.len() as u64,
+            hash: digest(bytes),
+            print: print_of(bytes, None).0,
+            prefixes: prefix_hashes_of(layout, first, bytes),
+        }
+    }
+
+    /// Where in `len` bytes the fingerprint's three windows do not look,
+    /// from `from` on: a 4 KiB block.
+    fn outside_windows(len: usize, from: usize) -> usize {
+        const WINDOW: usize = 16 << 10;
+        let windows = [0, (len / 2) & !0xfff, len - WINDOW];
+        let at = (from..len - 4096)
+            .step_by(4096)
+            .find(|&at| windows.iter().all(|&w| at + 4096 <= w || at >= w + WINDOW))
+            .expect("a block no window covers");
+        assert!(at >= from);
+        at
+    }
+
+    /// Run u45: the smallest levels of another texture matched and the
+    /// level shown did not (a door plate striped for a frame). A copy of
+    /// the whole texture stands in only for memory that holds its whole
+    /// picture; a view of the smaller levels alone, for memory whose
+    /// smaller levels match.
+    #[test]
+    fn a_stand_in_needs_the_levels_it_shows() {
+        let layout = layout(512, 98, 8);
+        let size = layout.size as usize;
+        let old = noise(size, 1);
+        let held = held_of(&layout, 0, &old);
+        let small = layout.bytes_from(1) as usize;
+        let mut other = old.clone();
+        other[small..].copy_from_slice(&noise(size - small, 2));
+        let at = |m: &Vec<u8>| m.as_ptr() as u64;
+        assert_eq!(same_picture_at(&held, &layout, at(&old), 0, |_| true), 0, "the same picture");
+        assert_ne!(
+            same_picture_at(&held, &layout, at(&other), 0, |_| true),
+            0,
+            "level 0 is another picture's"
+        );
+        assert_eq!(
+            same_picture_at(&held, &layout, at(&other), 1, |_| true),
+            0,
+            "a view from level 1 shows only levels that match"
+        );
+    }
+
+    /// The same, with level 0 another picture's only in a block the
+    /// fingerprint's three 16 KiB windows do not look at.
+    #[test]
+    fn a_stand_in_sees_a_change_anywhere_in_the_level_it_shows() {
+        let layout = layout(512, 98, 8);
+        let size = layout.size as usize;
+        let old = noise(size, 3);
+        let held = held_of(&layout, 0, &old);
+        let at = outside_windows(size, layout.bytes_from(1) as usize);
+        let mut other = old.clone();
+        other[at..at + 4096].copy_from_slice(&noise(4096, 4));
+        assert_ne!(
+            same_picture_at(&held, &layout, other.as_ptr() as u64, 0, |_| true),
+            0,
+            "4 KiB of level 0 at {at:#x} are another picture's"
+        );
+    }
+
+    /// Runs u46-u47: the cheap look let a 512x512 normal map (format 83)
+    /// stand in with its copy out of date three times: title memory had
+    /// changed where neither its smallest levels nor its three windows
+    /// look.
+    #[test]
+    fn the_cheap_look_sees_a_change_outside_its_windows() {
+        let layout = layout(512, 83, 8);
+        let size = layout.size as usize;
+        let memory = noise(size, 5);
+        let held = held_of(&layout, 0, &memory);
+        assert_eq!(
+            cheap_current_at(&held, &layout, 0, 0, memory.as_ptr() as u64, |_| true),
+            0,
+            "unchanged: current"
+        );
+        let at = outside_windows(size, layout.bytes_from(1) as usize);
+        let mut changed = memory.clone();
+        changed[at..at + 4096].copy_from_slice(&noise(4096, 6));
+        assert_ne!(
+            cheap_current_at(&held, &layout, 0, 0, changed.as_ptr() as u64, |_| true),
+            0,
+            "4 KiB of level 0 at {at:#x} changed"
+        );
+    }
 }
 
 #[cfg(test)]

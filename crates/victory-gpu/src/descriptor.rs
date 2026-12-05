@@ -148,6 +148,8 @@ fn mirror(handle: u64) {
         // sent may read the record before then (census u14).
         if crate::records::told_at_copy() {
             crate::records::copied_now(handle, 40);
+        } else if crate::records::tell_at_call_on() {
+            crate::records::tell_at_call(handle);
         } else if crate::records::stand_at_call_on() {
             crate::records::stand_at_call(handle);
         }
@@ -221,6 +223,26 @@ pub(crate) fn stand_at_call(handle: u64) {
     }
     if let Some(index) = heap.index(handle) {
         crate::records::stood_at_call(heap, index, handle);
+    }
+}
+
+/// A record our call wrote at `handle`, told now
+/// ([`crate::records::tell_at_call`]).
+pub(crate) fn tell_at_call(handle: u64) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&(_, _, at)) = heaps
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&handle))
+    else {
+        return;
+    };
+    // SAFETY: as in `mirror`.
+    let heap = unsafe { &*(at as *const Heap) };
+    if heap.desc.kind != VIEWS_KIND || heap.canon {
+        return;
+    }
+    if let Some(index) = heap.index(handle) {
+        crate::records::told_called(heap, index, handle);
     }
 }
 

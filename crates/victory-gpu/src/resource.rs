@@ -1196,6 +1196,12 @@ pub(crate) struct Held {
     pub(crate) bytes: u64,
     pub(crate) hash: crate::texture::Digest,
     pub(crate) print: u64,
+    /// Hashes of the bytes from the start of title memory that the smaller
+    /// levels take (level, hash; level 0: none), filled from the same read
+    /// (`crate::texture::prefix_hashes`): whether a view of the smaller
+    /// levels alone still shows what memory holds after the title wrote
+    /// larger ones (run u36: zoom streams larger levels in).
+    pub(crate) prefixes: [(u32, u128); 4],
 }
 
 /// [`HostTexture::serial`] of the last one made.
@@ -1424,6 +1430,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        note_copy(this as usize, 2);
         if old.0.filled {
             sweep_members().remove(&(this as usize));
         }
@@ -1733,6 +1740,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
+        note_copy(this as usize, 1);
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -2169,6 +2177,42 @@ pub(crate) fn card_accounting(
     }
 }
 
+/// Census (`VICTORY_ZERO_CENSUS`): per title texture, the last eight things
+/// done to its host copy, newest first, as (frame, code): 1 made, 2 let go
+/// to be made with more levels, 3 moved out of a block, 4 let go to empty a
+/// block, 5 let go for room or age, 6 the title texture released (what
+/// follows is of another texture at the same address), 7 a slot written with a
+/// view of it while it had no host copy. The census prints them beside each slot
+/// read black, to tell why its texture had no host copy when named again.
+#[cfg(windows)]
+static COPY_EVENTS: std::sync::Mutex<Option<std::collections::HashMap<usize, [(u64, u8); 8]>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+pub(crate) fn note_copy(this: usize, code: u8) {
+    if !victory_shader::emit::pixel_trace::census() {
+        return;
+    }
+    let frame = crate::frame::current();
+    let mut map = COPY_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let ring = map
+        .get_or_insert_with(Default::default)
+        .entry(this)
+        .or_insert([(0, 0); 8]);
+    ring.rotate_right(1);
+    ring[0] = (frame, code);
+}
+
+/// [`note_copy`]'s events for `this`, newest first.
+#[cfg(windows)]
+pub(crate) fn copy_events(this: usize) -> Vec<(u64, u8)> {
+    let map = COPY_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()
+        .and_then(|m| m.get(&this))
+        .map(|ring| ring.iter().copied().filter(|&(_, c)| c != 0).collect())
+        .unwrap_or_default()
+}
+
 #[cfg(windows)]
 static REFAULT: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -2313,6 +2357,7 @@ fn move_out(waited: &[usize], all: &std::collections::BTreeSet<usize>) {
         crate::texture::unstage(at as This);
         r.host.grown.store(true, Relaxed);
         if let Some(old) = made.take() {
+            note_copy(at, 3);
             bytes += old.0.bytes;
             if old.0.filled {
                 sweep_members().remove(&at);
@@ -2495,6 +2540,7 @@ pub(crate) fn let_go_idle() {
     let began = crate::clock::Instant::now();
     let all = textures();
     let mut gone = |host: std::sync::Arc<HostTexture>, at: usize, why: usize| {
+        note_copy(at, if why == 0 { 4 } else { 5 });
         LET_GO_FOR[why].fetch_add(1, Relaxed);
         LET_GO_FOR[why + 1].fetch_add(host.bytes, Relaxed);
         went += 1;
@@ -2995,6 +3041,27 @@ pub(crate) fn in_existing_heap(
     hosted_for(this, true, Some((first, &new))).map(|v| (v.0, new.get()))
 }
 
+/// Whether title texture `this` has a host copy that holds the levels from
+/// `first` on (as [`want_level`] asks; it would let go of one that does not
+/// and make it again). Nothing is made or let go here.
+#[cfg(windows)]
+pub(crate) fn copy_covers(this: This, first: u32) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref()
+        .is_some_and(|(host, _)| host.base == 0 || host.base <= base_level(&r.desc, first))
+}
+
+/// A title texture's width, height, levels and format, for logs.
+#[cfg(windows)]
+pub(crate) fn texture_shape(this: This) -> (u64, u32, u16, u32) {
+    let d = &resource(this).desc;
+    (d.width, d.height, d.mip_levels, d.format)
+}
+
 /// A title texture's host copy if it is made; not made here.
 #[cfg(windows)]
 pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
@@ -3002,6 +3069,26 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
         return None;
     }
     hosted(this, false).map(|made| made.0)
+}
+
+/// [`made_copy`] without waiting: `None` if another thread holds the
+/// texture's lock (callers holding descriptor slot locks must not wait for
+/// it), `Some(None)` if there is no host copy.
+#[cfg(windows)]
+pub(crate) fn made_copy_now(this: This) -> Option<Option<std::sync::Arc<HostTexture>>> {
+    if this.is_null() {
+        return Some(None);
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return Some(None);
+    }
+    let made = match r.host.made.try_lock() {
+        Ok(made) => made,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(made.as_ref().map(|(copy, _)| copy.clone()))
 }
 
 /// A host texture like the title's: same description, in GPU memory,
@@ -3284,6 +3371,9 @@ impl Drop for Resource {
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
+            // Census: a texture made later at this address is another one.
+            note_copy(address, 6);
+            crate::descriptor::host::forget_at_once(address);
             crate::texback::released(address);
             crate::texlate::gone(address);
             {
@@ -3680,6 +3770,22 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<Placed> 
         .get(&(address, key))
         .or_else(|| map.get(&(address, *desc)))?;
     Some(Placed::retain(*found as This))
+}
+
+/// [`texture_at_made`] without waiting: `None` if another thread holds the
+/// table (callers holding descriptor slot locks must not wait for it),
+/// `Some(None)` if there is no such texture.
+pub(crate) fn texture_at_made_now(address: u64, desc: &[u32; 14]) -> Option<Option<Placed>> {
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
+    let map = match PLACED_TEXTURES.try_lock() {
+        Ok(map) => map,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)));
+    Some(found.map(|found| Placed::retain(*found as This)))
 }
 
 /// Whether a copy into a title texture also goes into the textures of the

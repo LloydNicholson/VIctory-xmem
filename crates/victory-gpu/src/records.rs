@@ -858,6 +858,23 @@ pub(crate) fn resolve(c: &Canon, words: &[u32; 4]) -> u32 {
     made(c, key, words)
 }
 
+/// Census: the title texture view slot `slot` is the slot of, if any (for a
+/// placed view, the resource made for its placement, never made here).
+pub(crate) fn texture_of_slot(slot: u32) -> Option<usize> {
+    let key = canon().keys.get(slot as usize)?.load(Acquire);
+    if key == 0 {
+        return None;
+    }
+    match crate::descriptor::view_of(key as u32, (key >> 32) as u32)? {
+        View::Shader(r, _) | View::Unordered(r, _, _) => Some(r),
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::resource::texture_at_made(address, &resource).map(|p| p.this() as usize)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn slot_at(handle: u64) -> Option<u32> {
     let c = canon();
     let words = read(handle);
@@ -940,8 +957,14 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64, how: u8) {
             on
         });
     if (ready || make_all) && let Some(resource) = waiting_texture(words[1], words[2]) {
-        let _ = crate::resource::host_copy(resource as crate::object::This);
-        STATS[TOLD_MADE].fetch_add(1, Relaxed);
+        if how == 40 && tell_at_call_on() {
+            // Told at our call: the host copy is the next round's to make,
+            // if a record still names the view then.
+            make_later(resource, slot, key_of(words[1], words[2]));
+        } else {
+            let _ = crate::resource::host_copy(resource as crate::object::This);
+            STATS[TOLD_MADE].fetch_add(1, Relaxed);
+        }
     }
     let stood = |c: &Canon| {
         let stood = c.host.stand_in(slot, old);
@@ -1028,6 +1051,105 @@ fn budget() -> bool {
         USED.store(0, Relaxed);
     }
     USED.load(Relaxed) < cap && crate::resource::room_lately() && USED.fetch_add(1, Relaxed) < cap
+}
+
+/// Whether a record our call writes into the title's marked heap is told at
+/// once, as the round would tell it ([`tell_at_call`]): off unless
+/// `VICTORY_TELL_AT_CALL=1`.
+pub(crate) fn tell_at_call_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_TELL_AT_CALL").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "records: records our calls write are told at once, their host copies made by the next round (VICTORY_TELL_AT_CALL)");
+        on
+    })
+}
+
+/// A record our call just wrote at `handle` in the title's marked heap,
+/// told now rather than at the next round. Census u24: of 1,175 slots read
+/// black because the title wrote their record while a list that reads it was
+/// on the card, 706 had been put to rest and 1,157 were stood in for (by the
+/// same texture or one like it) at the round, after the card had read them.
+/// Told here, the slot shows its own view (a rested slot whose texture still
+/// has its host copy) or what the round would have shown, before the card
+/// reads it. No host copy is made here (run u16: a host copy for every record
+/// written, 9.3 GB, device lost); the next round makes those the records
+/// still name ([`make_later`]), as it made them before. A record whose slot
+/// shows it already costs three loads.
+#[inline]
+pub(crate) fn tell_at_call(handle: u64) {
+    let words = read(handle);
+    if words[0] != VIEW_TAG || words[3] & BUFFER != 0 {
+        return;
+    }
+    let c = canon();
+    let key = key_of(words[1], words[2]);
+    let named = words[3] & SLOT;
+    if c.holds(named, key) && c.host.quick_key(named) == key {
+        return;
+    }
+    // Only a view the slot can show now: no host copy is made or let go at
+    // a call (run u25: told at each call while the title loaded, 38,000 host
+    // copies were made and the card ran out of memory). Others wait for the
+    // round, as before.
+    let began = crate::clock::Instant::now();
+    let ready = match crate::descriptor::view_of(words[1], words[2]) {
+        Some(view @ View::Placed(..)) => {
+            crate::descriptor::host::placed_at_once()
+                && crate::descriptor::host::placed_ready_vouched(&view)
+        }
+        Some(View::Shader(r, _) | View::Unordered(r, _, _)) => {
+            !crate::resource::host_waits(r as crate::object::This)
+                && crate::resource::made_copy(r as crate::object::This).is_some()
+        }
+        _ => false,
+    };
+    if !ready {
+        STATS[AT_LEFT].fetch_add(1, Relaxed);
+        STATS[CALL_NS].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        return;
+    }
+    STATS[AT_CALL].fetch_add(1, Relaxed);
+    crate::descriptor::tell_at_call(handle);
+    crate::descriptor::host::unvouch();
+    STATS[CALL_NS].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// [`tell_at_call`]'s record at `index` of `heap`.
+#[cold]
+pub(crate) fn told_called(heap: &Heap, index: u32, handle: u64) {
+    if let Some(cell) = heap.named.get(index as usize) {
+        STATS[CALL_LOOKED].fetch_add(1, Relaxed);
+        told_at(canon(), cell, handle, 40);
+    }
+}
+
+/// Textures told at a call that wait for their host copy: (resource, the
+/// view's slot, the view's key).
+static MAKE_LATER: Mutex<Vec<(usize, u32, u64)>> = Mutex::new(Vec::new());
+
+fn make_later(resource: usize, slot: u32, key: u64) {
+    MAKE_LATER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((resource, slot, key));
+}
+
+/// The host copies of textures told at a call, made by the round for the
+/// views a record still names (the title writes most of them again before a
+/// round while it loads: those are not made).
+fn make_told_at_call(c: &Canon) {
+    let waiting = std::mem::take(&mut *MAKE_LATER.lock().unwrap_or_else(|e| e.into_inner()));
+    for (resource, slot, key) in waiting {
+        let named = c.holds(slot, key)
+            && c.refs.get(slot as usize).is_some_and(|r| r.load(Acquire) != 0);
+        if named && crate::resource::host_waits(resource as crate::object::This) {
+            let _ = crate::resource::host_copy(resource as crate::object::This);
+            STATS[AT_COPY_MADE].fetch_add(1, Relaxed);
+        } else if !named {
+            STATS[AT_LEFT].fetch_add(1, Relaxed);
+        }
+    }
 }
 
 /// Whether a view our call wrote over another in the title's marked heap has
@@ -1161,6 +1283,7 @@ pub(crate) fn forgotten(i: u32, generation: u32) {
 
 pub(crate) fn round(required: bool) {
     let c = canon();
+    make_told_at_call(c);
     let mut all = 0u64;
     let mut sweep = 0u32;
     crate::descriptor::title_view_heaps(|heap| {
@@ -1280,6 +1403,7 @@ pub(crate) fn copy_aside(list: &crate::host::HostList, from: u64, len: u64) -> O
 }
 
 pub(crate) fn line(frames: f64) {
+    crate::descriptor::host::placed_line(frames);
     let s: Vec<f64> = STATS
         .iter()
         .map(|s| s.swap(0, Relaxed) as f64 / frames)

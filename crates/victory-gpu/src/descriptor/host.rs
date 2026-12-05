@@ -2614,10 +2614,7 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| match kin(&old, &view) {
-                Kin::Same => true,
-                kin => crate::resource::room_lately() && kin.kept(KEEP_SHOWN),
-            });
+            let kept = old.is_some_and(|old| keeps_shown(&old, &view));
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
@@ -2754,6 +2751,9 @@ impl HostHeap {
                 );
                 self.put(f.index);
                 note_slot(f.index, 25);
+                if follow_on() {
+                    note_flipped(&view);
+                }
                 #[cfg(feature = "diagnostics")]
                 let was = shown;
                 self.quick_is(f.index, 0);
@@ -3213,10 +3213,96 @@ impl HostHeap {
             return false;
         };
         let kin = kin(&old, &new);
+        let at_call_kin = same && stand_at_call_kind() && matches!(kin, Kin::Moved | Kin::Sized);
         if !is_texture_view(&old)
-            || !(kin == Kin::Same || !same && crate::resource::room_lately() && kin.kept(KEEP_SHOWN))
+            || !(kin == Kin::Same
+                || at_call_kin
+                || !same && kin != Kin::Same && keeps_shown(&old, &new))
         {
             return false;
+        }
+        // At a call (`same`): only an old view whose host copy holds what
+        // title memory holds now (runs u21-u22 showed other pixels where
+        // the old copy was out of date). Each look reads the texture's
+        // memory, within the same frame budget as `placed_verdict`.
+        // Which look said yes, for the verify run: 0 the smaller levels, 1
+        // the cheap look, 2 the whole look, 3 none made.
+        let mut path = 3u8;
+        if same && stand_at_call_checked() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let levels = if kin == Kin::Same && stand_at_call_levels() {
+                let l = levels_stand_in(&old);
+                STOOD_LEVELS[usize::from(if l == 9 { 7 } else { l.min(6) })].fetch_add(1, Relaxed);
+                l == 0
+            } else {
+                false
+            };
+            let cheap = if levels || !stand_at_call_cheap() {
+                None
+            } else {
+                let c = cheap_stand_in(&old);
+                STOOD_CHEAP[usize::from(c.min(9))][usize::from(kin != Kin::Same)].fetch_add(1, Relaxed);
+                Some(c)
+            };
+            path = if levels { 0 } else { 1 };
+            match cheap {
+                Some(0) => {}
+                // No fingerprint kept: the whole look decides.
+                None | Some(6 | 9) if !levels => {
+                    let verdict = placed_verdict(&old);
+                    if verdict != 0 {
+                        note_slot(to, 49);
+                        STOOD_CHECK[usize::from(verdict.min(5))].fetch_add(1, Relaxed);
+                        note_refused(to, verdict, kin, &old, &new);
+                        return false;
+                    }
+                    STOOD_CHECK[0].fetch_add(1, Relaxed);
+                    path = 2;
+                }
+                None | Some(6 | 9) => {}
+                Some(c) => {
+                    // The cheap look's answer, for the census (60-69).
+                    note_slot(to, 60 + c.min(9));
+                    if c == 8 {
+                        note_black_cause(AT_CALL_OUT_OF_TIME);
+                    }
+                    return false;
+                }
+            }
+        }
+        if at_call_kin && stand_at_call_same_picture() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let new_address = match &new {
+                View::Placed(false, _, desc) => u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                _ => 0,
+            };
+            let picture = match (kin, placed_texture_first(&old)) {
+                (Kin::Moved, Some((from, first))) if new_address != 0 => usize::from(looks_timed(|| {
+                    crate::texture::holds_same_picture(from, new_address, first, cheap_take)
+                })),
+                (Kin::Moved, _) => 8,
+                _ => 9,
+            };
+            STOOD_PICTURE[picture].fetch_add(1, Relaxed);
+            if picture != 0 {
+                note_slot(to, 50);
+                if picture == 6 {
+                    note_black_cause(AT_CALL_OUT_OF_TIME);
+                }
+                return false;
+            }
+        }
+        if same && stand_verify_on() {
+            let new_address = match (&new, kin) {
+                (View::Placed(false, _, desc), Kin::Moved) => u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                _ => 0,
+            };
+            verify_stand_in(path, kin, &old, new_address);
+            if new_address != 0
+                && let Some((this, first)) = placed_texture_first(&old)
+            {
+                note_new_place(this, first, new_address, to);
+            }
         }
         let _made = self.made.lock(to);
         if self.made.get(to).unwrap_or(0) != 0 {
@@ -3513,9 +3599,29 @@ impl HostHeap {
                 view.waiting_texture()
             };
             if let Some(texture) = waiting {
+                // Census: the slot was written while its texture had no host copy.
+                crate::resource::note_copy(texture, 7);
                 super::wait_for(texture, handle);
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some()) && !in_place(&view);
+            // A placed texture's view whose host copy holds what title
+            // memory holds now is made at once, not after the texture pass
+            // (`VICTORY_PLACED_AT_ONCE=1`).
+            let verdict = if later
+                && waiting.is_none()
+                && matches!(view, View::Placed(false, ..))
+                && placed_at_once()
+            {
+                placed_verdict(&view)
+            } else {
+                9
+            };
+            // Census: made at once (44), or why not (45-48).
+            if verdict < 9 {
+                note_slot(index, 44 + verdict);
+            }
+            let at_once = verdict == 0;
+            let later = later && !at_once;
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
@@ -3535,7 +3641,7 @@ impl HostHeap {
                 // And of another texture that can stand for it: black, then
                 // grey for a frame or two is what popped.
                 if is_texture_view(&old) {
-                    let kept = crate::resource::room_lately() && kin.kept(KEEP_SHOWN);
+                    let kept = keeps_shown(&old, &view);
                     rewritten(kin, kept);
                     if kept {
                         note_slot(index, 24);
@@ -3567,10 +3673,7 @@ impl HostHeap {
                     return Some(view);
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| match kin(&old, &view) {
-                    Kin::Same => true,
-                    kin => crate::resource::room_lately() && kin.kept(KEEP_SHOWN),
-                });
+                let kept = old.is_some_and(|old| keeps_shown(&old, &view));
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
@@ -5105,6 +5208,149 @@ impl Kin {
 }
 
 /// [`Kin`] of the view `old`, which a slot shows, and `new`.
+/// Whether a slot goes on showing `old` while the texture `new` views
+/// waits to be made and filled ([`keeps`], with the room asked lately and
+/// the picture looked at only when it matters).
+fn keeps_shown(old: &View, new: &View) -> bool {
+    keeps(kin(old, new), crate::resource::room_lately, || {
+        !kept_same_picture_on() || kept_same_picture(old, new)
+    })
+}
+
+/// [`keeps_shown`]'s rule: a view of the same texture always; another
+/// that can stand for it while there is room, and one of the same
+/// description placed elsewhere only if it holds the same picture there
+/// (run u47: a poster blue for a frame, an object blue for three, with
+/// no stand-in at a call to blame; test
+/// `a_slot_keeps_another_texture_only_if_it_is_the_same_picture`).
+fn keeps(kin: Kin, room: impl FnOnce() -> bool, same_picture: impl FnOnce() -> bool) -> bool {
+    match kin {
+        Kin::Same => true,
+        Kin::Moved => room() && kin.kept(KEEP_SHOWN) && same_picture(),
+        kin => room() && kin.kept(KEEP_SHOWN),
+    }
+}
+
+/// Whether the texture pass keeps another texture of the kind only when it
+/// is the same picture ([`keeps`]): off unless `VICTORY_KEPT_SAME_PICTURE=1`.
+/// Runs u48-u49 with it on: no wrong picture in u48, but about three times
+/// the slots black in their first frame (0.29-0.32 a frame against
+/// 0.08-0.10), most of the looks unable to answer (a lock taken, out of
+/// time, no texture).
+fn kept_same_picture_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_KEPT_SAME_PICTURE").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "descriptors: a slot keeps showing another texture of the kind only if it is the same picture (VICTORY_KEPT_SAME_PICTURE)");
+        on
+    })
+}
+
+/// Since the start, the texture pass's looks at another texture of the kind
+/// it would keep: [same picture (kept), another picture, a lock taken, no
+/// texture or not placed, out of time].
+static KEPT_LOOKS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+const KEPT_SAME: usize = 0;
+const KEPT_ANOTHER: usize = 1;
+const KEPT_LOCK: usize = 2;
+const KEPT_NONE: usize = 3;
+const KEPT_OUT_OF_TIME: usize = 4;
+
+/// [`KEPT_LOOKS`]'s index for [`crate::texture::holds_same_picture_now`]'s
+/// answer: 0 the same picture, None a lock taken, 1/2/7 no copy, no small
+/// hash or layout unknown, 6 over the frame's look time, others another
+/// picture (or the shown levels not lookable).
+fn kept_look(answer: Option<u8>) -> usize {
+    match answer {
+        None => KEPT_LOCK,
+        Some(0) => KEPT_SAME,
+        Some(6) => KEPT_OUT_OF_TIME,
+        Some(1 | 2 | 7) => KEPT_NONE,
+        Some(_) => KEPT_ANOTHER,
+    }
+}
+
+/// Counts of one frame at a time (run u49: why slots went black, frame by
+/// frame, to set beside the census's bursts).
+struct FrameTally<const N: usize> {
+    frame: u64,
+    counts: [u32; N],
+}
+
+impl<const N: usize> FrameTally<N> {
+    const fn new() -> Self {
+        Self { frame: u64::MAX, counts: [0; N] }
+    }
+
+    /// Counts `k` in `frame`; when `frame` is a later one, hands over the
+    /// frame that ended and its counts if anything was counted in it.
+    fn add(&mut self, frame: u64, k: usize) -> Option<(u64, [u32; N])> {
+        let ended = if frame != self.frame {
+            let was = (self.frame, self.counts);
+            self.frame = frame;
+            self.counts = [0; N];
+            (was.0 != u64::MAX && was.1.iter().any(|&n| n != 0)).then_some(was)
+        } else {
+            None
+        };
+        if let Some(n) = self.counts.get_mut(k) {
+            *n += 1;
+        }
+        ended
+    }
+}
+
+/// Run u49: per frame, the texture pass's looks ([`KEPT_LOOKS`]'s five) and
+/// at calls the stand-ins turned away out of time (index 5).
+static BLACK_CAUSES: Mutex<FrameTally<6>> = Mutex::new(FrameTally::new());
+const AT_CALL_OUT_OF_TIME: usize = 5;
+
+/// Counts `k` in this frame's [`BLACK_CAUSES`]; logs the frame that ended
+/// when anything but a kept same picture was counted in it.
+fn note_black_cause(k: usize) {
+    let ended = BLACK_CAUSES.lock().unwrap_or_else(|e| e.into_inner()).add(crate::frame::current(), k);
+    if let Some((frame, c)) = ended
+        && c[1..].iter().any(|&n| n != 0)
+    {
+        tracing::info!(
+            "black causes in frame {frame}: texture pass looks [same, another picture, lock taken, no texture, out of time] {:?}, at calls out of time {}",
+            &c[..5],
+            c[5]
+        );
+    }
+}
+
+/// Whether `old`'s copy holds what title memory holds where `new` views:
+/// the same picture moved. Without waiting for a lock (callers hold slot
+/// locks): a lock taken answers no.
+fn kept_same_picture(old: &View, new: &View) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let answer = (|| {
+        let View::Placed(false, _, desc) = new else {
+            return KEPT_NONE;
+        };
+        let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+        let View::Placed(false, resource, old_desc) = old else {
+            return KEPT_NONE;
+        };
+        let old_at = u64::from(old_desc[10]) | u64::from(old_desc[11]) << 32;
+        let Some(texture) = crate::resource::texture_at_made_now(old_at, resource) else {
+            return KEPT_LOCK;
+        };
+        let Some(texture) = texture else {
+            return KEPT_NONE;
+        };
+        let Some(origin) = crate::texture::has_copy_origin_now(old_at, resource) else {
+            return KEPT_LOCK;
+        };
+        let first = if origin { 0 } else { crate::resource::first_mip(old_desc) };
+        kept_look(crate::texture::holds_same_picture_now(texture.this(), at, first, cheap_take))
+    })();
+    KEPT_LOOKS[answer].fetch_add(1, Relaxed);
+    note_black_cause(answer);
+    answer == KEPT_SAME
+}
+
 fn kin(old: &View, new: &View) -> Kin {
     if same_placed_texture(old, new) {
         return Kin::Same;
@@ -5563,6 +5809,84 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 #[cfg(test)]
 mod tests {
+    /// Runs u47-u48 question: the texture pass keeps showing another
+    /// texture of the kind while the new one waits ("kept other"), and
+    /// nothing asked whether it is the same picture. A slot keeps a view of
+    /// the same texture; of another of the kind only if it is the same
+    /// picture moved (a poster went blue for a frame in run u47).
+    #[test]
+    fn a_slot_keeps_another_texture_only_if_it_is_the_same_picture() {
+        assert!(super::keeps(super::Kin::Same, || false, || false), "the same texture");
+        assert!(
+            super::keeps(super::Kin::Moved, || true, || true),
+            "another of the kind holding the same picture"
+        );
+        assert!(
+            !super::keeps(super::Kin::Moved, || true, || false),
+            "another of the kind holding another picture"
+        );
+        assert!(!super::keeps(super::Kin::Moved, || false, || true), "no room");
+        assert!(!super::keeps(super::Kin::Other, || true, || true), "another kind");
+    }
+
+    /// Run u46 counted 4,334 stand-ins as harmful whose new place could
+    /// not be read whole (its larger levels not there yet): nothing is
+    /// known of those.
+    #[test]
+    fn a_verify_that_could_not_read_knows_nothing() {
+        use super::{verify_harm, Harm};
+        let never = || -> bool { panic!("asked only of the same texture") };
+        for unreadable in [1, 4, 5, 7] {
+            assert_eq!(verify_harm(Some(unreadable), u32::MAX, 0, true, 1, never), Harm::Unknown);
+        }
+        assert_eq!(verify_harm(Some(0), 0, 0, true, 1, never), Harm::Harmless);
+        // Other bytes: harmful when no small hash up to the level shown
+        // matched.
+        assert_eq!(verify_harm(Some(3), u32::MAX, 0, true, 1, never), Harm::Harmful);
+        assert_eq!(verify_harm(Some(3), 2, 0, true, 1, never), Harm::Harmful);
+        assert_eq!(verify_harm(Some(3), 2, 2, true, 1, never), Harm::Harmless);
+        assert_eq!(verify_harm(Some(8), 1, 3, true, 1, never), Harm::Harmless);
+        // The same texture: its copy out of date is harmful, unless the
+        // smaller-levels look let it in and those levels are unchanged.
+        assert_eq!(verify_harm(None, u32::MAX, u32::MAX, true, 1, never), Harm::Harmless);
+        assert_eq!(verify_harm(None, u32::MAX, u32::MAX, false, 1, never), Harm::Harmful);
+        assert_eq!(verify_harm(None, u32::MAX, u32::MAX, false, 0, || true), Harm::Harmless);
+        assert_eq!(verify_harm(None, u32::MAX, u32::MAX, false, 0, || false), Harm::Harmful);
+    }
+
+    /// Run u48: five bursts of black slots, their census stories saying
+    /// "not stood in at call (cheap): out of time". The texture pass's look
+    /// shares that time; once it is spent the look answers 6 (over the
+    /// budget), which counted as another picture and hid why the slot
+    /// went black.
+    #[test]
+    fn a_kept_look_out_of_time_is_not_another_picture() {
+        use super::{kept_look, KEPT_ANOTHER, KEPT_LOCK, KEPT_NONE, KEPT_OUT_OF_TIME, KEPT_SAME};
+        assert_eq!(kept_look(Some(0)), KEPT_SAME);
+        assert_eq!(kept_look(Some(6)), KEPT_OUT_OF_TIME, "over the budget");
+        assert_eq!(kept_look(None), KEPT_LOCK);
+        for other in [3, 4, 5, 10, 11] {
+            assert_eq!(kept_look(Some(other)), KEPT_ANOTHER, "answer {other}");
+        }
+        for nothing in [1, 2, 7] {
+            assert_eq!(kept_look(Some(nothing)), KEPT_NONE, "answer {nothing}");
+        }
+    }
+
+    /// The counts of one frame are handed over when the next frame's first
+    /// count comes, and a frame with nothing counted hands over nothing.
+    #[test]
+    fn a_frame_tally_hands_over_the_frame_that_ended() {
+        let mut t = super::FrameTally::<3>::new();
+        assert_eq!(t.add(10, 1), None);
+        assert_eq!(t.add(10, 1), None);
+        assert_eq!(t.add(10, 2), None);
+        assert_eq!(t.add(11, 0), Some((10, [0, 2, 1])));
+        assert_eq!(t.add(13, 2), Some((11, [1, 0, 0])));
+        assert_eq!(t.add(13, 9), None, "out of range: ignored");
+        assert_eq!(t.add(14, 0), Some((13, [0, 0, 1])));
+    }
+
     use super::*;
 
     /// Every host sampler heap backs all 2,048 hardware descriptors and
@@ -6652,6 +6976,1032 @@ fn null_paint() -> Option<u32> {
     })
 }
 
+/// Whether a placed texture's view is made as soon as it is written when its
+/// texture's host copy is current ([`placed_ready`]): off unless
+/// `VICTORY_PLACED_AT_ONCE=1`.
+///
+/// Census u27: of 1,365 slots read black because the title pointed a table
+/// entry at a view while a list that reads it was on the card, 815 were
+/// views of placed textures whose host copy had been made long before and
+/// never let go. A placed view is made only after the texture pass has
+/// uploaded what it shows (`later`: `View::is_buffer` holds for placed
+/// views), one to three frames on; until then the slot shows nothing or
+/// what it showed.
+pub(crate) fn placed_at_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_PLACED_AT_ONCE").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, budget_mb = placed_budget() >> 20, "descriptors: placed texture views made at once when their host copy is current (VICTORY_PLACED_AT_ONCE)");
+        on
+    })
+}
+
+/// Bytes of title memory [`placed_ready`] may compare a frame
+/// (`VICTORY_PLACED_AT_ONCE_MB`, 16 MB): each look reads the texture's levels.
+fn placed_budget() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_PLACED_AT_ONCE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(16)
+            << 20
+    })
+}
+
+/// Whether the old view standing in at a call
+/// (`crate::records::stand_at_call`) may also be a texture of the same kind
+/// elsewhere or in another size (not only the same texture):
+/// `VICTORY_STAND_AT_CALL_KIND=1`, off by default (run u21 had another
+/// texture of the same kind on a face for ten seconds).
+fn stand_at_call_kind() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_STAND_AT_CALL_KIND").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "descriptors: at a call, a texture of the same kind may stand in too (VICTORY_STAND_AT_CALL_KIND)");
+        on
+    })
+}
+
+/// Whether the old view standing in at a call must have a host copy that
+/// holds what title memory holds now: on unless
+/// `VICTORY_STAND_AT_CALL_CHECK=0`.
+fn stand_at_call_checked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_STAND_AT_CALL_CHECK").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "descriptors: an old view stands in at a call only if its copy is current (VICTORY_STAND_AT_CALL_CHECK)");
+        on
+    })
+}
+
+/// Old views looked at to stand in at a call: current (stood in), then not,
+/// by [`placed_verdict`]'s reason (1-4), and not a placed view (5).
+static STOOD_CHECK: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Old views turned away at calls since the start (run u37: which part of
+/// the check the zoom's textures fail): by reason (1-5 as
+/// [`STOOD_CHECK`]) and kin (same, moved, sized); and for reasons 3 and 4,
+/// [`crate::texture::levels_unchanged`] of the old view's levels (0-5).
+static REFUSED: [[std::sync::atomic::AtomicU64; 3]; 6] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 6];
+static REFUSED_LEVELS: [[std::sync::atomic::AtomicU64; 6]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 6] }; 2];
+static REFUSED_LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A placed view's title texture and the level it is read from, as
+/// [`placed_verdict`] takes them.
+fn placed_texture_first(view: &View) -> Option<(crate::object::This, u32)> {
+    let View::Placed(false, resource, desc) = view else {
+        return None;
+    };
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let this = crate::resource::texture_at_made(address, resource)?.this();
+    let first = if crate::texture::has_copy_origin(address, resource) {
+        0
+    } else {
+        crate::resource::first_mip(desc)
+    };
+    Some((this, first))
+}
+
+/// Counts (and for the first 300, logs) an old view turned away at a call.
+fn note_refused(slot: u32, verdict: u8, kin: Kin, old: &View, new: &View) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let k = match kin {
+        Kin::Same => 0,
+        Kin::Moved => 1,
+        _ => 2,
+    };
+    REFUSED[usize::from(verdict.min(5))][k].fetch_add(1, Relaxed);
+    let old_at = placed_texture_first(old);
+    let levels = match (verdict, old_at) {
+        (3 | 4, Some((this, first))) => {
+            let l = crate::texture::levels_unchanged(this, first);
+            REFUSED_LEVELS[usize::from(verdict - 3)][usize::from(l.min(5))].fetch_add(1, Relaxed);
+            l
+        }
+        _ => 9,
+    };
+    if REFUSED_LINES.fetch_add(1, Relaxed) >= 300 {
+        return;
+    }
+    let new_at = placed_texture_first(new);
+    let held = old_at.and_then(|(this, _)| {
+        let copy = crate::resource::made_copy(this)?;
+        let held = (*copy.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
+        Some((held.first, held.bytes, held.prefixes.iter().filter(|p| p.0 != 0).count()))
+    });
+    let span = old_at.and_then(|(this, first)| crate::texture::title_span(this, first)).map(|s| s.1);
+    tracing::info!(
+        slot, verdict, ?kin, levels,
+        old = ?old_at.map(|(t, f)| (t as usize, f)),
+        new = ?new_at.map(|(t, f)| (t as usize, f)),
+        old_shape = old_at.map(|(t, _)| shape(t)).unwrap_or_default(),
+        new_shape = new_at.map(|(t, _)| shape(t)).unwrap_or_default(),
+        ?held, ?span,
+        frame = crate::frame::current(),
+        "old view turned away at a call"
+    );
+}
+
+/// Placed views looked at by [`placed_ready`], per reason: made at once,
+/// no texture made for the placement yet, its host copy missing or without
+/// the levels asked, over the frame's budget, title memory changed since
+/// the upload; and the nanoseconds spent comparing.
+static PLACED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+thread_local! {
+    /// The placed texture and level a call just found current
+    /// ([`placed_ready`] of `crate::records::tell_at_call`), so that the
+    /// slot made in that same call does not compare again.
+    static VOUCHED: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Whether placed view `view` may be made now: its texture has a host copy
+/// holding the levels the view shows, filled from the bytes title memory
+/// holds now (`crate::texture::unchanged`: a view the title writes over
+/// reused memory must not show what that memory held before, run u22).
+/// Nothing is made or let go here.
+pub(crate) fn placed_ready(view: &View) -> bool {
+    placed_verdict(view) == 0
+}
+
+/// [`placed_ready`]'s answer with its reason: 0 ready; 1 no texture made for
+/// the placement yet; 2 its host copy missing or short of the levels the
+/// view shows; 3 over the frame's budget; 4 title memory changed since the
+/// upload; 9 not a placed view this looks at.
+fn placed_verdict(view: &View) -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let View::Placed(false, resource, desc) = view else {
+        return 9;
+    };
+    if resource[0] == 1 || in_place(view) {
+        return 9;
+    }
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let Some(texture) = crate::resource::texture_at_made(address, resource) else {
+        PLACED[1].fetch_add(1, Relaxed);
+        return 1;
+    };
+    let this = texture.this();
+    let first = if crate::texture::has_copy_origin(address, resource) {
+        0
+    } else {
+        crate::resource::first_mip(desc)
+    };
+    if !crate::resource::copy_covers(this, first) {
+        PLACED[2].fetch_add(1, Relaxed);
+        return 2;
+    }
+    if VOUCHED.with(|v| v.replace((0, 0))) == (this as usize, first) {
+        PLACED[0].fetch_add(1, Relaxed);
+        note_at_once(this, first, 0);
+        return 0;
+    }
+    let bytes = crate::texture::title_span(this, first).map_or(u64::MAX, |(_, b)| b);
+    if !take_budget(bytes) {
+        PLACED[3].fetch_add(1, Relaxed);
+        return 3;
+    }
+    let began = crate::clock::Instant::now();
+    let same = crate::texture::unchanged(this, first);
+    PLACED[5].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    PLACED[if same { 0 } else { 4 }].fetch_add(1, Relaxed);
+    if same {
+        note_at_once(this, first, 0);
+    }
+    if same { 0 } else { 4 }
+}
+
+/// Takes `bytes` of the frame's budget of title memory read to compare
+/// ([`placed_budget`]), if they fit. Counted only when taken: a texture
+/// turned away leaves the room for smaller ones (runs u29-u34 counted it
+/// anyway, and one big texture turned away every one after it in a burst).
+fn take_budget(bytes: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    static USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let frame = crate::frame::current();
+    if FRAME.swap(frame, Relaxed) != frame {
+        USED.store(0, Relaxed);
+    }
+    let budget = placed_budget();
+    USED.fetch_update(Relaxed, Relaxed, |used| {
+        used.checked_add(bytes).filter(|&n| n <= budget)
+    })
+    .is_ok()
+}
+
+/// Whether the old view `old` of the same texture may stand in at a call
+/// because the levels it shows still hold what title memory holds there,
+/// though larger levels were written since its copy was filled (run u37:
+/// 5,421 of 6,014 same-texture views turned away for changed memory had
+/// only larger levels written, the zoom streaming them in). Reads only the
+/// smaller levels, within the frame's budget. 0 yes; otherwise
+/// [`crate::texture::levels_unchanged`]'s answer, or 6 over the budget, 9
+/// not a placed view this looks at.
+fn levels_stand_in(old: &View) -> u8 {
+    let View::Placed(false, resource, _) = old else {
+        return 9;
+    };
+    if resource[0] == 1 || in_place(old) {
+        return 9;
+    }
+    let Some((this, first)) = placed_texture_first(old) else {
+        return 1;
+    };
+    let bytes = crate::texture::levels_bytes(this, first);
+    if bytes == 0 {
+        return 5;
+    }
+    if !cheap_take(bytes) {
+        return 6;
+    }
+    looks_timed(|| crate::texture::levels_unchanged(this, first))
+}
+
+/// [`crate::texture::cheap_current`] of the old view `old` at a call, within
+/// the frame's budget; 9 not a placed view this looks at.
+fn cheap_stand_in(old: &View) -> u8 {
+    let View::Placed(false, resource, _) = old else {
+        return 9;
+    };
+    if resource[0] == 1 || in_place(old) {
+        return 9;
+    }
+    let Some((this, first)) = placed_texture_first(old) else {
+        return 1;
+    };
+    CHEAP_TIME[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    looks_timed(|| crate::texture::cheap_current(this, first, cheap_take))
+}
+
+/// Runs `look` (a look at memory for a stand-in at a call) and adds its time
+/// to the frame's ([`cheap_take`]) and to the line's.
+fn looks_timed<T>(look: impl FnOnce() -> T) -> T {
+    use std::sync::atomic::Ordering::Relaxed;
+    let began = crate::clock::Instant::now();
+    let answer = look();
+    let ns = began.elapsed().as_nanos() as u64;
+    let frame = crate::frame::current();
+    CHEAP_TIME[0].fetch_add(ns, Relaxed);
+    if CHEAP_FRAME[0].swap(frame, Relaxed) != frame {
+        let last = CHEAP_FRAME[1].swap(0, Relaxed);
+        CHEAP_TIME[3].fetch_max(last, Relaxed);
+    }
+    CHEAP_FRAME[1].fetch_add(ns, Relaxed);
+    answer
+}
+
+/// Whether a look for a stand-in at a call may read `bytes` now. With
+/// `VICTORY_STAND_AT_CALL_CHEAP=1` the looks have a time budget of their own
+/// ([`cheap_ms`] a frame): run u42 timed them at ~4 µs each and 2.6 ms in
+/// its worst frame, yet the byte budget (sized for whole reads) turned
+/// 38,000 of them away. Otherwise the byte budget ([`take_budget`]).
+fn cheap_take(bytes: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !stand_at_call_cheap() {
+        return take_budget(bytes);
+    }
+    let frame = crate::frame::current();
+    let spent = if CHEAP_FRAME[0].load(Relaxed) == frame {
+        CHEAP_FRAME[1].load(Relaxed)
+    } else {
+        0
+    };
+    spent < cheap_ms() * 1_000_000
+}
+
+/// [`cheap_take`]'s budget in milliseconds a frame: `VICTORY_STAND_CHEAP_MS`,
+/// 2 by default.
+fn cheap_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_STAND_CHEAP_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2);
+        tracing::info!(ms, "descriptors: time a frame for the looks of stand-ins at calls (VICTORY_STAND_CHEAP_MS)");
+        ms
+    })
+}
+
+/// Since the last line: nanoseconds in looks for stand-ins at calls, cheap
+/// looks made, (unused), and the most nanoseconds of one frame.
+static CHEAP_TIME: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// The frame being summed and its nanoseconds so far.
+static CHEAP_FRAME: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether, at a call, an old view's copy is found current by
+/// [`cheap_stand_in`] (smallest levels and three windows) before the whole
+/// look: on with `VICTORY_STAND_AT_CALL_CHEAP=1`.
+fn stand_at_call_cheap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_STAND_AT_CALL_CHEAP").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "descriptors: at a call, an old view's copy may be found current by a cheap look (VICTORY_STAND_AT_CALL_CHEAP)");
+        on
+    })
+}
+
+/// Logging run u45 (`VICTORY_STAND_VERIFY=1`): every stand-in at a call is
+/// looked at whole after the look that let it in, and followed
+/// ([`note_at_once`], with `VICTORY_FOLLOW_SHOWN=1`). Run u44 showed a face
+/// blotched for a frame and covered in garbage for two after stand-ins;
+/// which look let them in was not known. Changes nothing shown.
+fn stand_verify_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_STAND_VERIFY").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "descriptors: stand-ins at calls looked at whole and followed (VICTORY_STAND_VERIFY)");
+        on
+    })
+}
+
+const VERIFY_PATH: [&str; 4] = ["smaller levels", "cheap look", "whole look", "no look"];
+
+/// Since the start, by the look that let a stand-in in (0-3): [looked at
+/// whole and the old copy current, old copy not current, old texture's
+/// upload still queued, same kind: the new place holds the whole picture,
+/// the new place holds other bytes, the new place all zero, the new place
+/// not readable, over the verify budget].
+static VERIFIED: [[std::sync::atomic::AtomicU64; 8]; 4] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; 4];
+/// Since the start, by the look (0-3): disagreements in the levels the
+/// stand-in shows (harmful: what showed was not the texture), and the rest
+/// (in levels it does not show, or the smaller-levels look's copy out of
+/// date beyond them).
+static VERIFY_HARM: [[std::sync::atomic::AtomicU64; 3]; 4] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 4];
+/// Lines logged of harmless disagreements, since the start (run u45 spent
+/// an overall cap on them by frame 1833 and the frames with a wrong picture
+/// had none).
+static VERIFY_LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The frame being counted and its stand-ins: by look (0-3) for the same
+/// texture, then (4-7) another of its kind, then disagreements, then the
+/// harmful ones among them.
+static VERIFY_FRAME: Mutex<(u64, [u32; 10])> = Mutex::new((u64::MAX, [0; 10]));
+
+/// Logging run u47: a stand-in of another texture of the kind whose new
+/// place is followed for [`NEW_PLACE_FRAMES`] frames: the frame, the new
+/// place and the bytes of the levels shown there, their fingerprint then
+/// ([`crate::texture::window_print`]), the old texture and level, the slot.
+/// Run u46 showed her face blue for a frame at a close-up cut although
+/// every such stand-in's new place held the old copy's bytes at the call:
+/// whether the title writes those places right after is the question.
+struct NewPlace {
+    frame: u64,
+    at: u64,
+    len: u64,
+    print: u64,
+    this: usize,
+    first: u32,
+    slot: u32,
+}
+
+const NEW_PLACE_FRAMES: u64 = 8;
+static NEW_PLACES: Mutex<Vec<NewPlace>> = Mutex::new(Vec::new());
+/// Since the start: [unchanged for all the frames, written over after 1-8
+/// frames, not followed].
+static NEW_PLACE_SEEN: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+static NEW_PLACE_LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_new_place(this: crate::object::This, first: u32, at: u64, slot: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (w, h, _, _) = crate::resource::texture_shape(this);
+    if w * u64::from(h) < 256 * 256 {
+        return;
+    }
+    let Some(len) = crate::texture::shown_span(this, first) else {
+        return;
+    };
+    if crate::um::touches_card(at as usize, len as usize) {
+        return;
+    }
+    let (print, _) = crate::texture::window_print(at, len);
+    {
+        let mut q = NEW_PLACES.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= 4000 {
+            NEW_PLACE_SEEN[9].fetch_add(1, Relaxed);
+            return;
+        }
+        q.push(NewPlace {
+            frame: crate::frame::current(),
+            at,
+            len,
+            print,
+            this: this as usize,
+            first,
+            slot,
+        });
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("new place follow".into())
+            .spawn(follow_new_places);
+    });
+}
+
+/// Looks again at each followed new place once a frame (from its own
+/// thread: no slot or copy lock is held while reading).
+fn follow_new_places() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut last = crate::frame::current();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let now = crate::frame::current();
+        if now == last {
+            continue;
+        }
+        last = now;
+        let due: Vec<NewPlace> = {
+            let mut q = NEW_PLACES.lock().unwrap_or_else(|e| e.into_inner());
+            let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *q).into_iter().partition(|e| e.frame < now);
+            *q = keep;
+            due
+        };
+        let mut again = Vec::new();
+        let mut changed_now = 0u32;
+        for e in due {
+            let age = now - e.frame;
+            let (print, blank) = crate::texture::window_print(e.at, e.len);
+            if print != e.print {
+                NEW_PLACE_SEEN[age.min(8) as usize].fetch_add(1, Relaxed);
+                changed_now += 1;
+                if NEW_PLACE_LINES.fetch_add(1, Relaxed) < 1500 {
+                    tracing::info!(
+                        "stand-in's new place written over: stood in at frame {} in slot {} by texture {:#x} ({}) from level {}; new place {:#x} ({} bytes shown) differs {age} frame(s) later{}",
+                        e.frame,
+                        e.slot,
+                        e.this,
+                        shape(e.this as crate::object::This),
+                        e.first,
+                        e.at,
+                        e.len,
+                        if blank { ", all zero now" } else { "" }
+                    );
+                }
+            } else if age >= NEW_PLACE_FRAMES {
+                NEW_PLACE_SEEN[0].fetch_add(1, Relaxed);
+            } else {
+                again.push(e);
+            }
+        }
+        if changed_now != 0 {
+            tracing::info!("stand-ins' new places written over, seen at frame {now}: {changed_now}");
+        }
+        NEW_PLACES.lock().unwrap_or_else(|e| e.into_inner()).extend(again);
+    }
+}
+
+/// What a disagreement the verify found means for what showed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Harm {
+    /// The levels shown were not the texture's.
+    Harmful = 0,
+    /// Only levels not shown differ (or the smaller-levels look's copy is
+    /// out of date beyond what it shows).
+    Harmless = 1,
+    /// The new place could not be read whole: nothing known.
+    Unknown = 2,
+}
+
+/// [`verify_stand_in`]'s verdict on a disagreement: `picture` is
+/// [`crate::texture::whole_same_picture`]'s answer for another texture of
+/// the kind (`None` for the same texture), `matched` the largest level its
+/// small hashes matched, `shown` the level the stand-in shows from;
+/// `levels_unchanged` asked only of a same-texture stand-in the
+/// smaller-levels look (`path` 0) let in.
+fn verify_harm(
+    picture: Option<u8>,
+    matched: u32,
+    shown: u32,
+    current: bool,
+    path: u8,
+    levels_unchanged: impl FnOnce() -> bool,
+) -> Harm {
+    match picture {
+        Some(0) => Harm::Harmless,
+        Some(3 | 8) if matched == u32::MAX || shown == u32::MAX || matched > shown => Harm::Harmful,
+        Some(3 | 8) => Harm::Harmless,
+        Some(_) => Harm::Unknown,
+        None if current || path == 0 && levels_unchanged() => Harm::Harmless,
+        None => Harm::Harmful,
+    }
+}
+
+/// See [`stand_verify_on`]. `new` is the new view's title memory for a
+/// stand-in of another texture of the kind, otherwise 0.
+fn verify_stand_in(path: u8, kin: Kin, old: &View, new: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    static USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const BUDGET: u64 = 256 << 20;
+    let p = usize::from(path.min(3));
+    let frame = crate::frame::current();
+    let other = kin != Kin::Same;
+    {
+        let mut f = VERIFY_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+        if f.0 != frame {
+            if f.0 != u64::MAX && f.1.iter().any(|&n| n != 0) {
+                let c = f.1;
+                tracing::info!(
+                    "stand-ins at calls in frame {}: same texture by [levels, cheap, whole, none] {:?}, same kind {:?}; {} disagreed with a whole look, {} of them in the levels shown",
+                    f.0, &c[..4], &c[4..8], c[8], c[9]
+                );
+            }
+            *f = (frame, [0; 10]);
+        }
+        f.1[p + if other { 4 } else { 0 }] += 1;
+    }
+    let Some((this, first)) = placed_texture_first(old) else {
+        return;
+    };
+    if FRAME.swap(frame, Relaxed) != frame {
+        USED.store(0, Relaxed);
+    }
+    let bytes = crate::texture::held_bytes(this) * if new != 0 { 2 } else { 1 };
+    if USED.fetch_add(bytes, Relaxed) + bytes > BUDGET {
+        VERIFIED[p][7].fetch_add(1, Relaxed);
+        return;
+    }
+    let current = crate::texture::unchanged(this, first);
+    let queued = crate::texture::is_staged_now(this) == Some(true);
+    VERIFIED[p][if current { 0 } else { 1 }].fetch_add(1, Relaxed);
+    if queued {
+        VERIFIED[p][2].fetch_add(1, Relaxed);
+    }
+    let (picture, matched, shown) = if new != 0 {
+        let (r, m, shown) = crate::texture::whole_same_picture(this, new, first);
+        VERIFIED[p][match r {
+            0 => 3,
+            3 => 4,
+            8 => 5,
+            _ => 6,
+        }]
+        .fetch_add(1, Relaxed);
+        (Some(r), m, shown)
+    } else {
+        (None, u32::MAX, u32::MAX)
+    };
+    let wrong = !current || queued || picture.is_some_and(|r| r != 0);
+    if !wrong {
+        note_at_once(this, first, 2 + path.min(2));
+        return;
+    }
+    // Harmful: the levels shown differ. Of another texture, when no hash of
+    // a level up to the one shown from matched; of the same texture, when
+    // the copy is out of date, unless the smaller-levels look let it in
+    // and those levels are unchanged (it shows no more).
+    // Unknown: the new place could not be read whole (its larger levels,
+    // which the stand-in does not show, not there yet: run u46 counted
+    // 4,334 of these as harmful).
+    let harm = verify_harm(picture, matched, shown, current, path, || {
+        crate::texture::levels_unchanged(this, first) == 0
+    });
+    let (harmful, unknown) = (harm == Harm::Harmful, harm == Harm::Unknown);
+    VERIFY_HARM[p][harm as usize].fetch_add(1, Relaxed);
+    let logged = {
+        let mut f = VERIFY_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+        f.1[8] += 1;
+        if harmful {
+            f.1[9] += 1;
+        }
+        if f.0 != frame || unknown {
+            false
+        } else if harmful {
+            f.1[9] <= 40
+        } else {
+            VERIFY_LINES.fetch_add(1, Relaxed) < 300
+        }
+    };
+    if logged {
+        tracing::info!(
+            "stand-in at a call looked at whole: frame {frame}, {}, let in by the {}, {}; texture {:#x} ({}) from level {first} (shows from {}): its copy {}{}{}",
+            if harmful { "HARMFUL (the levels shown differ)" } else { "harmless" },
+            VERIFY_PATH[p],
+            if other { "another texture of the kind" } else { "the same texture" },
+            this as usize,
+            shape(this),
+            if shown == u32::MAX { "?".to_string() } else { shown.to_string() },
+            if current { "current" } else { "NOT current (title memory differs)" },
+            if queued { ", its upload still queued" } else { "" },
+            match picture {
+                None => String::new(),
+                Some(0) => format!("; new place {new:#x} holds the whole picture"),
+                Some(r) => format!(
+                    "; new place {new:#x} {} (largest level of the copy's small hashes that matched: {})",
+                    match r {
+                        3 => "holds OTHER bytes",
+                        8 => "all zero",
+                        _ => "not readable",
+                    },
+                    if matched == u32::MAX { "none".to_string() } else { matched.to_string() }
+                ),
+            }
+        );
+    }
+    note_at_once(this, first, 2 + path.min(2));
+}
+
+/// Since the start: [`cheap_stand_in`]'s answers (0-9), [same texture,
+/// another of its kind].
+static STOOD_CHEAP: [[std::sync::atomic::AtomicU64; 2]; 10] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 10];
+
+/// Whether, at a call, an old view of the smaller levels alone may stand in
+/// for a view of the same texture ([`levels_stand_in`]): on with
+/// `VICTORY_STAND_AT_CALL_LEVELS=1`.
+fn stand_at_call_levels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_STAND_AT_CALL_LEVELS").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "descriptors: at a call, an old view stands in if the levels it shows are unchanged (VICTORY_STAND_AT_CALL_LEVELS)");
+        on
+    })
+}
+
+/// Whether a texture of the same kind stands in at a call
+/// (`VICTORY_STAND_AT_CALL_KIND`) only when the new texture's memory holds
+/// the old copy's bytes, the same picture moved: on unless
+/// `VICTORY_STAND_AT_CALL_SAME_PICTURE=0`. Run u37 showed a face blue for a
+/// frame with it off.
+fn stand_at_call_same_picture() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_STAND_AT_CALL_SAME_PICTURE").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "descriptors: a texture of the same kind stands in at a call only if it is the same picture (VICTORY_STAND_AT_CALL_SAME_PICTURE)");
+        on
+    })
+}
+
+/// Since the start: same-texture old views at calls by
+/// [`levels_stand_in`]'s answer (0-6, 9 as 7); same-kind stand-ins by
+/// [`crate::texture::holds_same_picture`]'s answer (0-7, 10-11), 8 not a
+/// placed view, 9 another size.
+static STOOD_LEVELS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+static STOOD_PICTURE: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+
+/// Logging run u31: what became of the textures [`placed_verdict`] showed at
+/// once. Run u30 showed block noise on a character's skin for 2 s with
+/// placed views made at once: a host copy can match title memory and still
+/// not be the texture (bytes left there before the title's data arrived).
+/// Each texture shown at once is followed: an upload that finds other data
+/// within [`FOLLOW`] frames means we showed what was there before; the
+/// texture's memory compared again later without an upload between means
+/// the copy went stale and nothing refreshed it.
+struct AtOnce {
+    /// Texture -> (frame first shown, held hash then, its host copy's
+    /// `holds`, level asked, found replaced, how shown: 0 at once, 1 by
+    /// the texture pass's flip).
+    by_texture: std::collections::HashMap<usize, (u64, u128, usize, u32, bool, u8)>,
+    /// The host copy's `holds` -> texture.
+    by_holds: std::collections::HashMap<usize, usize>,
+}
+
+static AT_ONCE: std::sync::Mutex<Option<AtOnce>> = std::sync::Mutex::new(None);
+static AT_ONCE_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Frames a texture shown at once is followed.
+const FOLLOW: u64 = 600;
+/// Textures shown, per how ([`AtOnce::by_texture`]), then: the upload found
+/// other data; the upload found the same; compared later: memory changed
+/// with no upload; same.
+/// Indexed by how * 2 + whether the texture is 64x64 or bigger.
+static FOLLOWED: [[std::sync::atomic::AtomicU64; 4]; 10] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 10];
+/// Lines logged by the following.
+static FOLLOW_LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const HOW: [&str; 5] = [
+    "at once",
+    "by the texture pass",
+    "standing in at a call by its smaller levels",
+    "standing in at a call by a cheap look",
+    "standing in at a call by a whole look",
+];
+
+/// Whether textures shown are followed (logging run u31): off unless
+/// `VICTORY_FOLLOW_SHOWN=1`.
+pub(crate) fn follow_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_FOLLOW_SHOWN").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "descriptors: placed textures shown are followed for later uploads and stale copies (VICTORY_FOLLOW_SHOWN)");
+        on
+    })
+}
+
+/// [`note_at_once`] for a placed view the texture pass just showed.
+fn note_flipped(view: &View) {
+    let View::Placed(false, resource, desc) = view else {
+        return;
+    };
+    if resource[0] == 1 || in_place(view) {
+        return;
+    }
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let Some(texture) = crate::resource::texture_at_made(address, resource) else {
+        return;
+    };
+    let first = if crate::texture::has_copy_origin(address, resource) {
+        0
+    } else {
+        crate::resource::first_mip(desc)
+    };
+    note_at_once(texture.this(), first, 1);
+}
+
+fn shape(this: crate::object::This) -> String {
+    let (w, h, levels, format) = crate::resource::texture_shape(this);
+    format!("{w}x{h} levels {levels} format {format}")
+}
+
+fn note_at_once(this: crate::object::This, first: u32, how: u8) {
+    if !follow_on() {
+        return;
+    }
+    let Some(copy) = crate::resource::made_copy(this) else {
+        return;
+    };
+    let Some(held) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return;
+    };
+    let holds = std::sync::Arc::as_ptr(&copy.holds) as usize;
+    // Only queued here: callers hold slot and copy locks (run u31 froze
+    // when the following took its table's lock under them).
+    QUEUED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(FollowEvent::Shown(this as usize, crate::frame::current(), held.hash.0, holds, first, how));
+    AT_ONCE_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What the following is told, taken in by [`follow_at_once`] under its own
+/// lock: shown (texture, frame, hash, holds, level, how); uploaded (holds,
+/// hash, frame).
+enum FollowEvent {
+    Shown(usize, u64, u128, usize, u32, u8),
+    Uploaded(usize, u128, u64),
+}
+
+/// Locked only to push or take (nothing is locked under it).
+static QUEUED: std::sync::Mutex<Vec<FollowEvent>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether a texture is big enough for a line of its own (the title's
+/// small data textures change every frame: run u31's 600 lines all went to
+/// 16x4 float ones).
+fn worth_a_line(this: crate::object::This) -> bool {
+    let (w, h, _, _) = crate::resource::texture_shape(this);
+    w * u64::from(h) >= 64 * 64
+}
+
+/// A texture of ours is gone: no longer followed.
+pub(crate) fn forget_at_once(this: usize) {
+    if !AT_ONCE_ANY.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    // Under the table's lock, then the queue's (the order everywhere), so
+    // that a queued "shown" of this texture is not taken in after it.
+    let mut g = AT_ONCE.lock().unwrap_or_else(|e| e.into_inner());
+    QUEUED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|q| !matches!(q, FollowEvent::Shown(t, ..) if *t == this));
+    if let Some(a) = g.as_mut()
+        && let Some((_, _, holds, _, _, _)) = a.by_texture.remove(&this)
+    {
+        a.by_holds.remove(&holds);
+    }
+}
+
+/// A host copy was filled anew (its `holds` at `holds`, now holding
+/// `hash`).
+pub(crate) fn upload_after_at_once(holds: usize, hash: crate::texture::Digest) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !AT_ONCE_ANY.load(Relaxed) {
+        return;
+    }
+    QUEUED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(FollowEvent::Uploaded(holds, hash.0, crate::frame::current()));
+}
+
+/// [`upload_after_at_once`]'s upload, taken in under the following's lock.
+fn uploaded(a: &mut AtOnce, holds: usize, hash: u128, now: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(&this) = a.by_holds.get(&holds) else {
+        return;
+    };
+    let Some(e) = a.by_texture.get_mut(&this) else {
+        return;
+    };
+    let age = now.saturating_sub(e.0);
+    if age > FOLLOW || e.4 {
+        return;
+    }
+    let big = worth_a_line(this as crate::object::This);
+    let how = usize::from(e.5) * 2 + usize::from(big);
+    if e.1 == hash {
+        FOLLOWED[how][1].fetch_add(1, Relaxed);
+        return;
+    }
+    e.4 = true;
+    FOLLOWED[how][0].fetch_add(1, Relaxed);
+    if big && FOLLOW_LINES.fetch_add(1, Relaxed) < 600 {
+        tracing::info!(
+            "shown, then replaced: texture {this:#x} ({}) shown {} from level {} at frame {}; an upload {age} frames later found other data",
+            shape(this as crate::object::This),
+            HOW[how / 2],
+            e.3,
+            e.0
+        );
+    }
+}
+
+/// Compares again, without an upload between, the textures shown at once
+/// at least 120 frames ago (at most 40 a call), and stops following those
+/// shown more than [`FOLLOW`] frames ago.
+fn follow_at_once() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !AT_ONCE_ANY.load(Relaxed) {
+        return;
+    }
+    let now = crate::frame::current();
+    let mut g = AT_ONCE.lock().unwrap_or_else(|e| e.into_inner());
+    let queued = std::mem::take(&mut *QUEUED.lock().unwrap_or_else(|e| e.into_inner()));
+    let a = g.get_or_insert_with(|| AtOnce {
+        by_texture: std::collections::HashMap::new(),
+        by_holds: std::collections::HashMap::new(),
+    });
+    for q in queued {
+        match q {
+            FollowEvent::Shown(this, frame, hash, holds, first, how) => {
+                // (A texture dropped since was taken out of the queue by
+                // `forget_at_once`, under this lock.)
+                a.by_texture
+                    .entry(this)
+                    .or_insert((frame, hash, holds, first, false, how));
+                a.by_holds.insert(holds, this);
+            }
+            FollowEvent::Uploaded(holds, hash, at) => uploaded(a, holds, hash, at),
+        }
+    }
+    let due: Vec<usize> = a
+        .by_texture
+        .iter()
+        .filter(|(_, e)| now.saturating_sub(e.0) >= 120)
+        .map(|(&t, _)| t)
+        .take(40)
+        .collect();
+    for this in due {
+        let Some((frame, _, holds, first, replaced, how)) = a.by_texture.remove(&this) else {
+            continue;
+        };
+        a.by_holds.remove(&holds);
+        if replaced {
+            continue;
+        }
+        let same = crate::texture::unchanged(this as crate::object::This, first);
+        let big = worth_a_line(this as crate::object::This);
+        FOLLOWED[usize::from(how) * 2 + usize::from(big)][if same { 3 } else { 2 }]
+            .fetch_add(1, Relaxed);
+        if !same
+            && big
+            && FOLLOW_LINES.fetch_add(1, Relaxed) < 600
+        {
+            tracing::info!(
+                "shown, then stale: texture {this:#x} ({}) shown {} from level {first} at frame {frame}; {} frames later title memory differs and no upload came",
+                shape(this as crate::object::This),
+                HOW[usize::from(how)],
+                now - frame
+            );
+        }
+    }
+    a.by_texture.retain(|_, e| now.saturating_sub(e.0) <= FOLLOW);
+    let keep: std::collections::HashSet<usize> = a.by_texture.values().map(|e| e.2).collect();
+    a.by_holds.retain(|h, _| keep.contains(h));
+}
+
+/// [`placed_ready`] for the call about to tell a record of `view`: what it
+/// finds current is not compared again by the slot made in that call.
+pub(crate) fn placed_ready_vouched(view: &View) -> bool {
+    let ready = placed_ready(view);
+    if ready
+        && let View::Placed(false, resource, desc) = view
+    {
+        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+        if let Some(texture) = crate::resource::texture_at_made(address, resource) {
+            let first = if crate::texture::has_copy_origin(address, resource) {
+                0
+            } else {
+                crate::resource::first_mip(desc)
+            };
+            VOUCHED.with(|v| v.set((texture.this() as usize, first)));
+        }
+    }
+    ready
+}
+
+/// Forgets what [`placed_ready_vouched`] found, once the call it was for is
+/// done: a later look compares again.
+pub(crate) fn unvouch() {
+    VOUCHED.with(|v| v.set((0, 0)));
+}
+
+/// The line of [`placed_ready`]'s looks since the last, per frame.
+pub(crate) fn placed_line(frames: f64) {
+    if follow_on() {
+        use std::sync::atomic::Ordering::Relaxed;
+        follow_at_once();
+        for (how, n) in FOLLOWED.iter().enumerate() {
+            let f: Vec<u64> = n.iter().map(|n| n.swap(0, Relaxed)).collect();
+            tracing::info!(
+                "textures shown {} ({}), followed: {} an upload found other data, {} an upload found the same, {} memory changed with no upload, {} still the same",
+                HOW[how / 2],
+                if how % 2 == 1 { "64x64 or bigger" } else { "smaller" },
+                f[0], f[1], f[2], f[3]
+            );
+        }
+    }
+    if crate::records::stand_at_call_on() {
+        let s: Vec<f64> = STOOD_CHECK
+            .iter()
+            .map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames)
+            .collect();
+        tracing::info!(
+            "old views at calls per frame: {:.1} current; not: {:.1} no texture, {:.1} copy short, {:.1} over the budget, {:.1} memory changed, {:.1} not placed",
+            s[0], s[1], s[2], s[3], s[4], s[5]
+        );
+        let r: Vec<[u64; 3]> = REFUSED.iter().map(|a| a.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))).collect();
+        let l: Vec<[u64; 6]> = REFUSED_LEVELS.iter().map(|a| a.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))).collect();
+        tracing::info!(
+            "old views turned away at calls since the start [same, moved, sized]: no texture {:?}, copy short {:?}, over the budget {:?}, memory changed {:?}, not placed {:?}; \
+             their smaller levels alone [unchanged, no copy, copy begins there, no hash, changed, unreadable]: over the budget {:?}, memory changed {:?}",
+            r[1], r[2], r[3], r[4], r[5], l[0], l[1]
+        );
+        let lv: Vec<u64> = STOOD_LEVELS.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        let pc: Vec<u64> = STOOD_PICTURE.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        tracing::info!(
+            "same texture at calls since the start, by its smaller levels: {} unchanged (stood in), {} no copy, {} copy begins there, {} no hash, {} changed, {} unreadable, {} over the budget, {} not placed; \
+             same kind at calls by picture: {} same picture (stood in), {} no copy, {} no small hash, {} other bytes, {} memory on the card, {} read short, {} over the budget, {} layout unknown, {} not placed, {} another size, {} smallest levels the same but the shown levels not, {} shown levels not lookable",
+            lv[0], lv[1], lv[2], lv[3], lv[4], lv[5], lv[6], lv[7], pc[0], pc[1], pc[2], pc[3], pc[4], pc[5], pc[6], pc[7], pc[8], pc[9], pc[10], pc[11]
+        );
+        let k: Vec<u64> = KEPT_LOOKS.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        tracing::info!(
+            "another texture of the kind the texture pass would keep, since the start: {} the same picture (kept), {} another picture, {} a lock taken, {} no texture, {} out of time",
+            k[0], k[1], k[2], k[3], k[4]
+        );
+        if stand_verify_on() {
+            for (p, v) in VERIFIED.iter().enumerate() {
+                let v: Vec<u64> = v.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed)).collect();
+                tracing::info!(
+                    "stand-ins at calls let in by the {} since the start, looked at whole: {} copy current, {} copy NOT current, {} upload still queued; same kind: {} whole picture at the new place, {} OTHER bytes there, {} all zero there, {} not readable; {} over the verify budget",
+                    VERIFY_PATH[p], v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]
+                );
+                let h = &VERIFY_HARM[p];
+                tracing::info!(
+                    "stand-ins at calls let in by the {} since the start that disagreed: {} HARMFUL (in the levels shown), {} harmless, {} unknown (new place not readable whole)",
+                    VERIFY_PATH[p],
+                    h[0].load(std::sync::atomic::Ordering::Relaxed),
+                    h[1].load(std::sync::atomic::Ordering::Relaxed),
+                    h[2].load(std::sync::atomic::Ordering::Relaxed)
+                );
+            }
+            let n: Vec<u64> = NEW_PLACE_SEEN.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed)).collect();
+            tracing::info!(
+                "stand-ins of another texture of the kind (256x256 or bigger) since the start, their new place followed {NEW_PLACE_FRAMES} frames: {} unchanged, written over after [1..8] frames {:?}, {} not followed (too many at once)",
+                n[0], &n[1..=8], n[9]
+            );
+        }
+        if stand_at_call_cheap() {
+            let c: Vec<[u64; 2]> = STOOD_CHEAP.iter().map(|a| a.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))).collect();
+            tracing::info!(
+                "cheap looks at old views at calls since the start [same, same kind]: current {:?}, no copy {:?}, levels missing {:?}, on the card {:?}, smallest levels changed {:?}, windows changed {:?}, no fingerprint {:?}, all zero {:?}, over the budget {:?}, not placed {:?}",
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]
+            );
+            let t: Vec<u64> = CHEAP_TIME.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+            tracing::info!(
+                "looks for stand-ins at calls per frame: {:.3} ms (the most in one frame {:.2} ms), {:.1} cheap looks",
+                t[0] as f64 / 1e6 / frames, t[3] as f64 / 1e6, t[1] as f64 / frames
+            );
+        }
+    }
+    if !placed_at_once() {
+        return;
+    }
+    let s: Vec<f64> = PLACED
+        .iter()
+        .map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames)
+        .collect();
+    tracing::info!(
+        "placed texture views per frame: {:.1} made at once; not: {:.1} no texture for the placement yet, {:.1} host copy missing or short of levels, {:.1} over the budget, {:.1} title memory changed; {:.3} ms comparing",
+        s[0], s[1], s[2], s[3], s[4], s[5] / 1e6
+    );
+}
+
 /// Names the path about to make a slot null or neutral, for
 /// `VICTORY_PAINT_SITES` (`VICTORY_LOG_NULL_SITES=1` also logs it).
 fn null_site(site: &'static str, index: u32) {
@@ -6759,6 +8109,20 @@ pub(crate) fn slot_code(code: u8) -> &'static str {
         41 => "replaced a view",
         42 => "named nothing before",
         43 => "stood in at call",
+        44 => "made at once",
+        45 => "not at once: no texture yet",
+        46 => "not at once: copy short",
+        47 => "not at once: over budget",
+        48 => "not at once: memory changed",
+        49 => "not stood in at call: old copy not current",
+        50 => "not stood in at call: not the same picture",
+        61 => "not stood in at call (cheap): no copy",
+        62 => "not stood in at call (cheap): copy lacks the levels",
+        63 => "not stood in at call (cheap): memory on the card",
+        64 => "not stood in at call (cheap): smallest levels changed",
+        65 => "not stood in at call (cheap): windows changed",
+        67 => "not stood in at call (cheap): all zero",
+        68 => "not stood in at call (cheap): out of time",
         39 => "told, copy",
         40 => "told at call",
         31 => "stood in",

@@ -364,6 +364,28 @@ fn census(t: &Trace, frame: u64) {
                     *f as i64 - b.0 as i64
                 );
             }
+            // Its texture's host copy: made, let go for more levels, moved
+            // out of a block, let go to empty a block, or for room or age;
+            // frames relative to the zero frame, oldest first.
+            match crate::records::texture_of_slot(i) {
+                None => out.push_str(",tex?"),
+                Some(texture) => {
+                    let _ = write!(out, ",tex{}", if crate::resource::host_waits(texture as crate::object::This) { "W" } else { "H" });
+                    for (f, code) in crate::resource::copy_events(texture).iter().rev() {
+                        let what = match code {
+                            1 => "made",
+                            2 => "grown",
+                            3 => "moved",
+                            4 => "emptied",
+                            5 => "idle",
+                            6 => "freed",
+                            7 => "waited",
+                            _ => "?",
+                        };
+                        let _ = write!(out, ".{what}{:+}", *f as i64 - b.0 as i64);
+                    }
+                }
+            }
             // Read in submission `s`; told `r` rounds and `t` us after it was sent.
             // Written `w` us after it was sent, finished `d` us after.
             if let Some(Some((s, r, t, w, d))) = times.and_then(|t| t.get(k)) {
