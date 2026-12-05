@@ -135,6 +135,7 @@ takes precedence over `VICTORY_WARM_JOBS`.
 | `VICTORY_GLASS_DIRT_OPACITY` | unset | 0.2 to 0.6 | Removes grey vertical drips on house window glass; 0.4 keeps average brightness |
 | `VICTORY_QUAD_GUARD` | unset | 1, 2 | Gives 0 for a pixel quad read from a neighbour that did not run the block, against noise; 2 also covers pixel swizzle quad reads |
 | `VICTORY_KILL_CONTINUE` | unset | 0, 1 | Keeps killed pixels in their quad, for blinking frosted-glass lines |
+| `VICTORY_EARLY_DEPTH` | unset (on) | 0 | `0` tests depth late again for glass and other programs the console tests first (glass then shows through characters); only the prison cell window keeps the early test |
 
 ### Experimental speed switches
 
