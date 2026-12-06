@@ -161,6 +161,7 @@ mentioned in its header. Diagnostics settings are listed under
 | `VICTORY_MOUSE_INVERT_Y=1` | Inverts mouse Y |
 | `VICTORY_HAPTICS_LOG=1` | Logs haptic levels |
 | `VICTORY_BENCH_MINUTES` | Benchmark length: 1 to 240, default 5 |
+| `VICTORY_GUARD_HOT_MS` | Default 20, `0` off, at most 1000. A block of title memory the title writes again within this many ms of the end of its last open stays open (unguarded) this long, and is copied at every refresh meanwhile instead of faulting and changing protection again: fewer of Wine's costly faults and protection changes while the world streams. After larp, which measured fewer frames over 70 ms with 20 under Proton. The `renderer port 6` frame line counts `blocks found hot` |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile from its `conf.toml`. Off by default |
 | `LSFG_PROCESS=<entry>` | The equivalent for lsfg-vk 1.0 |
 | `VERBOSE=1` | Turns Wine, vkd3d-proton and DXVK log lines back on |

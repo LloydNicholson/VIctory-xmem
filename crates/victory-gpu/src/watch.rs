@@ -1935,6 +1935,42 @@ fn rest() -> std::time::Duration {
 thread_local! {
     /// [`rest`], for what this thread asks.
     static REST_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// [`hot`], for what this thread notes.
+    static HOT_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// How long a hot block rests (`VICTORY_GUARD_HOT_MS=<ms>`, default 20, `0`:
+/// off): one whose write fault came soon after the end of its last rest, so
+/// soon after a refresh made it read-only again, within this time. It is
+/// left open this long instead of [`rest`], counted written at each asking
+/// meanwhile, so no write is missed; its copy takes it at every refresh,
+/// with no fault and no change of protection. Under Wine both cost far more
+/// than on Windows (a fault is a signal, and each protection change waits
+/// for Wine's one lock over the address space), and the streaming of the
+/// title's first minutes makes thousands a second.
+///
+/// After the larp fork (`LARP_GUARD_HOT`, from Darner's `DARNER_GUARD_HOT`),
+/// measured there under Proton: frames over 70 ms 331 -> 286 with 20 ms, the
+/// frame rate after it unchanged; 50 ms cut as many but cost 1.4 fps.
+fn hot() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        HOT_IN_TEST.get()
+    }
+    #[cfg(not(test))]
+    {
+        static HOT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+        *HOT.get_or_init(|| {
+            let ms = std::env::var("VICTORY_GUARD_HOT_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|ms| ms.is_finite() && *ms >= 0.0)
+                .unwrap_or(20.0)
+                .min(1000.0);
+            tracing::info!(ms, "guards: hot blocks rest unguarded");
+            std::time::Duration::from_secs_f64(ms / 1000.0)
+        })
+    }
 }
 
 struct Guards {
@@ -1961,12 +1997,13 @@ struct Guards {
     /// one opens them all. (A write's range can be huge, `fread`'s, so only
     /// these are looked up.)
     aliased: Blocks,
-    /// Blocks opened by a write fault, and when ([`rest`]). Behind a lock of
-    /// its own: faults note in it holding [`GUARDS`] shared.
+    /// Blocks opened by a write fault, when, and how long a hot one rests
+    /// ([`hot`]; zero: [`rest`]). Behind a lock of its own: faults note in it
+    /// holding [`GUARDS`] shared.
     opened: Mutex<
         std::collections::HashMap<
             usize,
-            crate::clock::Instant,
+            (crate::clock::Instant, std::time::Duration),
             std::hash::BuildHasherDefault<PageHash>,
         >,
     >,
@@ -1986,21 +2023,46 @@ impl Guards {
             return false;
         }
         let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
-        opened.get(&block).is_some_and(|at| at.elapsed() < rest)
+        let Some(&(at, hot)) = opened.get(&block) else {
+            return false;
+        };
+        let since = at.elapsed();
+        if since < rest {
+            return true;
+        }
+        let longer = since < hot;
+        if longer {
+            port6_count(P6_RESTED_HOT, 1);
+        }
+        longer
     }
 
-    /// A write fault opened `block`.
+    /// A write fault opened `block`. If it was last opened so recently that
+    /// its rest ended less than [`hot`] ago, it is hot and rests that long.
     fn opened(&self, block: usize) {
         const MANY: usize = 1 << 13;
+        let hot = hot();
         let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
         if opened.len() >= MANY {
-            let keep = std::time::Duration::from_millis(50);
-            opened.retain(|_, at| at.elapsed() < keep);
+            let keep = std::time::Duration::from_millis(50).max(rest() + hot * 2);
+            opened.retain(|_, (at, _)| at.elapsed() < keep);
             if opened.len() >= MANY {
                 opened.clear();
             }
         }
-        opened.insert(block, crate::clock::Instant::now());
+        let is_hot = !hot.is_zero()
+            && opened
+                .get(&block)
+                .is_some_and(|&(at, was)| at.elapsed() < rest().max(was) + hot);
+        if is_hot {
+            port6_count(P6_HOT, 1);
+        }
+        let rests = if is_hot {
+            hot
+        } else {
+            std::time::Duration::ZERO
+        };
+        opened.insert(block, (crate::clock::Instant::now(), rests));
     }
 }
 
