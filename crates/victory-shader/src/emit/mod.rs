@@ -81,6 +81,7 @@
 //!   It binds nothing.
 
 mod bitcode;
+pub(crate) mod code_patch;
 mod container;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
