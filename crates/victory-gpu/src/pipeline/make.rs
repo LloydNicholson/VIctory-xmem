@@ -44,6 +44,9 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// Lost a draw to [`pipeline_wait_budget`] once: its next asks wait as
+    /// any other does, so a draw the title makes once is lost once at most.
+    dropped_once: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -75,6 +78,7 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            dropped_once: AtomicBool::new(false),
         }
     }
 
@@ -371,6 +375,36 @@ fn screen_budget() -> Duration {
     std::time::Duration::from_millis(10000)
 }
 
+/// `VICTORY_PIPELINE_WAIT_MS=<ms>`: the waiting allowed per title frame,
+/// over all threads, for graphics pipelines that are not passes over the
+/// screen, in place of [`wait_budget`]; unset or `0`: that budget. A draw
+/// whose pipeline is not made within it is dropped for the frame, as past
+/// [`wait_budget`], and the pipeline waits in full at its next asks
+/// ([`Pending::dropped_once`]). Dispatches keep their own wait
+/// ([`ready_for_dispatch`]), passes over the screen theirs.
+///
+/// After the larp fork (`LARP_PIPELINE_WAIT_MS`): with a warm cache a late
+/// pipeline is rare, and a frame that waits for one hitches; 8 ms keeps a
+/// hitch under a frame or so, at the cost of a draw missing for a frame.
+fn pipeline_wait_budget() -> Option<Duration> {
+    static BUDGET: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let budget = parse_wait_ms(std::env::var("VICTORY_PIPELINE_WAIT_MS").ok().as_deref());
+        if let Some(d) = budget {
+            tracing::info!(
+                ms = d.as_millis() as u64,
+                "pipelines: graphics pipelines wait at most this a frame"
+            );
+        }
+        budget
+    })
+}
+
+fn parse_wait_ms(raw: Option<&str>) -> Option<Duration> {
+    let ms = raw?.trim().parse::<u64>().ok()?;
+    (ms > 0).then(|| Duration::from_millis(ms.min(wait_budget().as_millis() as u64)))
+}
+
 /// Whether passes over the screen go before the others.
 fn screens_first() -> bool {
     !screen_budget().is_zero()
@@ -406,7 +440,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        let short = (p.graphics.is_some() && !p.screen && !p.dropped_once.load(Ordering::Relaxed))
+            .then(pipeline_wait_budget)
+            .flatten();
+        wait(p, crate::frame::current(), short);
+        if short.is_some() && p.made.get().is_none() {
+            p.dropped_once.store(true, Ordering::Relaxed);
+        }
     }
     p.made.get()?.as_ref()
 }
@@ -495,19 +535,28 @@ impl Waited {
     }
 }
 
-/// Waits for `p` while frame `frame` has budget left.
-fn wait(p: &Pending, frame: u64) {
+/// Waits for `p` while frame `frame` has budget left: `short` in place of
+/// [`wait_budget`] if given ([`pipeline_wait_budget`]).
+fn wait(p: &Pending, frame: u64, short: Option<Duration>) {
     let screen = p.screen && screens_first();
     let budget = if screen {
         screen_budget()
     } else {
-        wait_budget()
+        short.unwrap_or_else(wait_budget)
     };
     if budget.is_zero() {
         return;
     }
-    static WAITED: [Mutex<Option<Waited>>; 2] = [const { Mutex::new(None) }; 2];
-    let waited_of = &WAITED[usize::from(screen)];
+    // Passes over the screen, the short budget and the rest each spend
+    // their own.
+    static WAITED: [Mutex<Option<Waited>>; 3] = [const { Mutex::new(None) }; 3];
+    let waited_of = &WAITED[if screen {
+        1
+    } else if short.is_some() {
+        2
+    } else {
+        0
+    }];
     let started = Instant::now();
     {
         let mut waited = waited_of.lock().unwrap_or_else(|e| e.into_inner());
@@ -833,6 +882,17 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_short_budget_is_opt_in_and_never_longer() {
+        assert_eq!(parse_wait_ms(None), None);
+        for off in ["", "0", " 0 ", "-5", "eight"] {
+            assert_eq!(parse_wait_ms(Some(off)), None, "{off:?}");
+        }
+        assert_eq!(parse_wait_ms(Some("8")), Some(Duration::from_millis(8)));
+        assert_eq!(parse_wait_ms(Some(" 8 ")), Some(Duration::from_millis(8)));
+        assert_eq!(parse_wait_ms(Some("100000")), Some(wait_budget()));
+    }
 
     #[test]
     fn worker_count_follows_the_processors() {
